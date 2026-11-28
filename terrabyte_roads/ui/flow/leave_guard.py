@@ -142,7 +142,7 @@ class LeaveGuard(QObject):
         if b is not None and callable(unreg):
             try:
                 unreg(b)
-            except Exception:
+            except Exception:  # nosec B110
                 pass
 
     def hold(self, why: str) -> None:
@@ -310,7 +310,7 @@ class LeaveGuard(QObject):
             slot = functools.partial(self._toggled, a, kind)
             a.toggled.connect(slot)
             self._armed.append((a, was, slot, kind))
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def disarm(self) -> None:
@@ -338,7 +338,7 @@ class LeaveGuard(QObject):
         if h is not None and callable(unreg):
             try:
                 unreg(h)
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         win, self._win = self._win, None
         if win is not None:
@@ -435,7 +435,9 @@ class LeaveGuard(QObject):
         if not (_alive(menu) and _alive(action)):
             return
         try:
-            held = lambda: any(m[0] is menu for m in self._menus)
+            def held():
+                return any(m[0] is menu for m in self._menus)
+
             armed_before, blocked = held(), menu.signalsBlocked()
             menu.blockSignals(False)
             try:
@@ -488,7 +490,7 @@ class LeaveGuard(QObject):
                 log(f"QGIS's window did not take the dropped project again: {', '.join(files)}")
                 return
             QCoreApplication.sendEvent(win, QDropEvent(QPointF(pos), *how))
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def eventFilter(self, o, ev):

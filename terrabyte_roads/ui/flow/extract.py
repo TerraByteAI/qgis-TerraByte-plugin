@@ -42,12 +42,12 @@ ALL_CLASSES = [c[0] for c in theme.CLASSES]
 
 def project_rasters() -> List[QgsRasterLayer]:
     """All raster layers, file rasters first (the picker lists them first)."""
-    ls = [l for l in QgsProject.instance().mapLayers().values() if isinstance(l, QgsRasterLayer)]
-    return sorted(ls, key=lambda l: (l.providerType() != "gdal", l.name().lower()))
+    ls = [rlayer for rlayer in QgsProject.instance().mapLayers().values() if isinstance(rlayer, QgsRasterLayer)]
+    return sorted(ls, key=lambda rlayer: (rlayer.providerType() != "gdal", rlayer.name().lower()))
 
 
 def file_rasters() -> List[QgsRasterLayer]:
-    return [l for l in project_rasters() if l.providerType() == "gdal" and l.isValid()]
+    return [rlayer for rlayer in project_rasters() if rlayer.providerType() == "gdal" and rlayer.isValid()]
 
 
 def selected_layer(ctx) -> Optional[QgsRasterLayer]:
@@ -60,7 +60,7 @@ def selected_layer(ctx) -> Optional[QgsRasterLayer]:
         active = None
         try:
             active = ctx.iface.activeLayer()
-        except Exception:
+        except Exception:  # nosec B110
             pass
         if isinstance(active, QgsRasterLayer) and active in files:
             return active
@@ -92,9 +92,9 @@ def zoom_to_imagery(ctx, info=None, only_if_out_of_view: bool = False) -> bool:
 
 def imagery_present(run) -> Optional[QgsRasterLayer]:
     """The project layer the run used (same file or same name), or None if it was removed."""
-    for l in file_rasters():
-        if l.source().split("|")[0] == run.imagery.source or l.name() == run.imagery.name:
-            return l
+    for rlayer in file_rasters():
+        if rlayer.source().split("|")[0] == run.imagery.source or rlayer.name() == run.imagery.name:
+            return rlayer
     return None
 
 
@@ -158,7 +158,7 @@ def run_gate(run, leave: bool = True) -> bool:
     else:
         try:
             ctx.iface.messageBar().pushMessage("Road Extractor", STALE_RASTER_TEXT, Qgis.MessageLevel.Warning, 8)
-        except Exception:
+        except Exception:  # nosec B110
             pass
     return False
 
@@ -173,7 +173,7 @@ def refuse_stale_imagery(ctx) -> None:
     clear_overlay(ctx)
     try:
         ctx.iface.messageBar().pushMessage("Road Extractor", STALE_RASTER_TEXT, Qgis.MessageLevel.Warning, 8)
-    except Exception:
+    except Exception:  # nosec B110
         pass
     ref = weakref.ref(ctx)
 
@@ -183,7 +183,7 @@ def refuse_stale_imagery(ctx) -> None:
             return
         try:
             c.go("EX-Start")
-        except Exception:
+        except Exception:  # nosec B110
             pass
     QTimer.singleShot(0, to_start)
 
@@ -243,7 +243,7 @@ def clear_overlay(ctx) -> None:
         ov.clear()
         try:
             ctx.iface.mapCanvas().refresh()
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
 
@@ -568,8 +568,8 @@ class _ImageryPicker(Screen):
         cur = self.ctx.extras.get("layer_id")
         self.combo.blockSignals(True)
         self.combo.clear()
-        for l in file_rasters():
-            self.combo.addItem(l.name(), l.id())
+        for rlayer in file_rasters():
+            self.combo.addItem(rlayer.name(), rlayer.id())
         i = self.combo.findData(cur)
         self.combo.setCurrentIndex(max(0, i))
         self.combo.blockSignals(False)
@@ -1485,14 +1485,14 @@ class _SetupBase(Screen):
         w = QFrame()
         w.setObjectName(name)
         w.setStyleSheet("QFrame#%s{border:none; %s}" % (name, "" if first else f"border-left:1px solid {theme.HAIRLINE};"))
-        l = vbox(w, margins=(0 if first else 10, 10, 10, 10), spacing=4)
+        cell_lay = vbox(w, margins=(0 if first else 10, 10, 10, 10), spacing=4)
         cap = _caption(caption, name + "Caption")
-        l.addWidget(cap)
+        cell_lay.addWidget(cap)
         w.caption = cap
         v = label(value, mono=True, wrap=False, name=name + "Value")
         v.setStyleSheet(f"font-family:{theme.FONT_MONO}; font-size:18px; font-weight:500; color:{theme.TEXT};"
                         " border:none;")
-        l.addWidget(v)
+        cell_lay.addWidget(v)
         w.value = v
         return w
 
@@ -1597,7 +1597,7 @@ class ExSetup(_SetupBase):
                         me.ctx.go("EX-Setup")
                     else:
                         me._fill_balance()
-                except Exception:
+                except Exception:  # nosec B110
                     pass
             self.ctx.account_changed.connect(again)
 

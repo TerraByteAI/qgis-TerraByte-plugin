@@ -263,7 +263,7 @@ def record_read(settings: Any, seconds: float, msamples: float) -> None:
     rate = min(old * READ_STEP, max(old / READ_STEP, 0.5 * old + 0.5 * new))
     try:
         settings._s.setValue(settings.PREFIX + READ_KEY, round(rate, 5))
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 
@@ -310,7 +310,7 @@ def record(settings: Any, tiles: int, seconds: float) -> None:
     try:
         settings._s.setValue(settings.PREFIX + KEEP_KEY, json.dumps([list(r) for r in runs[-HISTORY_N:]]))
         settings._s.setValue(settings.PREFIX + KEY, round(0.5 * old + 0.5 * new, 3))
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 

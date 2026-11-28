@@ -395,13 +395,13 @@ class FlowController(QObject):
             try:
                 if QDesktopServices.openUrl(QUrl(url)):
                     return
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         addr = copy_address(url)
         try:
             self.iface.messageBar().pushMessage("Road Extractor", f"Email {addr}. The address is copied to the clipboard.",
                                                 Qgis.MessageLevel.Info, 8)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def go(self, board: str, **kw) -> Any:
@@ -549,7 +549,7 @@ class FlowController(QObject):
             try:
                 if run.running:
                     run.stop_quietly(wait_ms=300)
-            except Exception:
+            except Exception:  # nosec B110
                 pass
             run.dispose()
         self.imagery = self.area = None

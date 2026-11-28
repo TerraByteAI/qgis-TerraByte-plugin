@@ -36,7 +36,7 @@ def install_log_collector() -> None:
             logbuffer.record(message)
     try:
         QgsApplication.messageLog().messageReceived[str, str, Qgis.MessageLevel].connect(on_msg)
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 

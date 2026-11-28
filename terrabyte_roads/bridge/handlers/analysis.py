@@ -115,7 +115,7 @@ def _resolve_layer_value(ctx: BridgeContext, value: Any) -> Any:
         return value
     proj = ctx.project
     if (proj.mapLayer(value) is not None or proj.mapLayersByName(value)
-            or any(l.name().lower() == value.lower() for l in proj.mapLayers().values())):
+            or any(lyr.name().lower() == value.lower() for lyr in proj.mapLayers().values())):
         return ctx.get_layer(value)
     return value
 

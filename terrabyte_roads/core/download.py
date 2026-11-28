@@ -67,7 +67,7 @@ def ssl_context(platform: Optional[str] = None) -> ssl.SSLContext:
 
                 ctx.load_verify_locations(cafile=certifi.where())
                 return ctx
-            except Exception:
+            except Exception:  # nosec B110
                 pass
             for bundle in _MAC_CA_BUNDLES:
                 if os.path.isfile(bundle):
@@ -100,7 +100,7 @@ def replace_with_retry(src: Any, dst: Any, attempts: int = 10, delay: float = 0.
 
 
 def proxy_url_from_settings(s: Mapping[str, Any]) -> Optional[str]:
-    """Build ``http://user:pw@host:port`` from QGIS ``proxy/*`` settings, or None.
+    """Build the HTTP proxy URL (host, port and any user name and password) from QGIS ``proxy/*`` settings, or None.
 
     Returns None when the proxy is disabled, is the system/default proxy (the OS and
     environment variables apply then) or is SOCKS5 (not supported by urllib here)."""

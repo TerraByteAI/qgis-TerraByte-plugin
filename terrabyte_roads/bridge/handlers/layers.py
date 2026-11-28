@@ -116,9 +116,9 @@ def list_layers(ctx: BridgeContext, type_filter: str = "all", limit: int = 100) 
     require_str("type_filter", type_filter, ["all", "raster", "vector"])
     n = clamp_limit(limit, 100, 500)
     root = ctx.project.layerTreeRoot()
-    ordered = [l for l in root.layerOrder()]
-    seen = {l.id() for l in ordered}
-    ordered += [l for l in ctx.project.mapLayers().values() if l.id() not in seen]
+    ordered = [lyr for lyr in root.layerOrder()]
+    seen = {lyr.id() for lyr in ordered}
+    ordered += [lyr for lyr in ctx.project.mapLayers().values() if lyr.id() not in seen]
     rows: List[Dict[str, Any]] = []
     total = 0
     for layer in ordered:

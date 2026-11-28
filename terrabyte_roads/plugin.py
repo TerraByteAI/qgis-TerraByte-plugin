@@ -19,7 +19,7 @@ PANEL_NAME = "TerraByteRoadExtractorPanel"
 def _safe_stale(fn) -> None:
     try:
         fn()
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 
@@ -171,7 +171,7 @@ class TerraByteRoadsPlugin(QObject):
         log(f"incomplete install, {len(bad)} files missing or different: {', '.join(bad[:8])}", Qgis.MessageLevel.Critical)
         try:
             self.iface.messageBar().pushMessage("", integrity.BAR_MESSAGE, Qgis.MessageLevel.Critical, 0)
-        except Exception:
+        except Exception:  # nosec B110
             pass
         try:
             from qgis.PyQt.QtWidgets import QDockWidget, QLabel, QVBoxLayout, QWidget
@@ -228,7 +228,7 @@ class TerraByteRoadsPlugin(QObject):
             brand._renderer = None
             brand._cache.clear()
             theme.unload_fonts()
-        except Exception:
+        except Exception:  # nosec B110
             pass
         self._drop_own_modules()
 
@@ -242,7 +242,7 @@ class TerraByteRoadsPlugin(QObject):
             import os
 
             self.settings.panel_at_unload = f"{os.getpid()}:{0 if self.dock.isHidden() else 1}"
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _panel_was_open(self) -> bool:

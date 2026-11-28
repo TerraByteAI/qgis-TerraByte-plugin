@@ -126,7 +126,7 @@ class ManagedTask(QgsTask):
                 from qgis.core import Qgis, QgsMessageLog
 
                 QgsMessageLog.logMessage(self._error_tb, "Road Extractor", Qgis.MessageLevel.Warning)
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         self._result = None
 

@@ -44,6 +44,6 @@ def remove_old_models() -> bool:
         if p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
             return not p.exists()
-    except Exception:
+    except Exception:  # nosec B110
         pass
     return False

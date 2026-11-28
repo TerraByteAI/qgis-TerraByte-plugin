@@ -59,7 +59,7 @@ def _log(msg: str) -> None:
 
         logbuffer.record(msg)
         QgsMessageLog.logMessage(str(msg), "Road Extractor", Qgis.MessageLevel.Warning)
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 

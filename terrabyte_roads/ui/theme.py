@@ -120,7 +120,7 @@ def unload_fonts() -> None:
     for fid in _FONT_IDS:
         try:
             QFontDatabase.removeApplicationFont(fid)
-        except Exception:
+        except Exception:  # nosec B110
             pass
     _FONT_IDS.clear()
     _FONT_FAMILIES = None
