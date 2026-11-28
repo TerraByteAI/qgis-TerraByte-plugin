@@ -126,7 +126,7 @@ class CloudClient(QObject):
             req.setRawHeader(b"Authorization", f"Bearer {token}".encode())
         try:
             req.setTransferTimeout(int(timeout_s * 1000))
-        except Exception:
+        except Exception:  # nosec B110
             pass
         body = data if data is not None else (json.dumps(json_body).encode() if json_body is not None else None)
         nam = QgsNetworkAccessManager.instance()
@@ -237,7 +237,7 @@ def _log(msg: str) -> None:
 
         logbuffer.record(msg)
         QgsMessageLog.logMessage(str(msg), "Road Extractor", Qgis.MessageLevel.Warning)
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 

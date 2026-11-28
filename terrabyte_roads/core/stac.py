@@ -77,6 +77,8 @@ def _retry_delay(retry_after: Optional[str], attempt: int) -> float:
 
 
 def _request_json(url: str, body: Optional[dict] = None, timeout: float = TIMEOUT_S) -> Any:
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise StacError(f"not an https URL: {redact(url)}")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"User-Agent": user_agent(), "Accept": "application/json"}
     if data is not None:
@@ -87,7 +89,7 @@ def _request_json(url: str, body: Optional[dict] = None, timeout: float = TIMEOU
     raw = b""
     for attempt in range(RETRY_ATTEMPTS):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 # https only, checked above
                 raw = resp.read()
             break
         except urllib.error.HTTPError as e:

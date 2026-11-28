@@ -142,4 +142,4 @@ def render_map_image(ctx: BridgeContext, width: int = 1024, height: int = 768, e
     return {"png_base64": base64.b64encode(bytes(ba)).decode("ascii"),
             "width": image.width(), "height": image.height(),
             "extent": extent_dict(ms.visibleExtent(), ms.destinationCrs()),
-            "layers": [l.name() for l in ms.layers()]}
+            "layers": [lyr.name() for lyr in ms.layers()]}

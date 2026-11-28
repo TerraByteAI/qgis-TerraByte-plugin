@@ -140,18 +140,18 @@ def teardown(ctx) -> None:
     if s is not None:
         try:
             s.close()
-        except Exception:
+        except Exception:  # nosec B110
             pass
     ov = getattr(ctx, "_review_overlays", None)
     ctx._review_overlays = None
     if ov is not None:
         try:
             ov.delete()
-        except Exception:
+        except Exception:  # nosec B110
             pass
     try:
         ctx.iface.mapCanvas().refresh()
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 
@@ -169,7 +169,7 @@ def start_review(ctx, result: Dict[str, Any], summary: Optional[Dict[str, Any]] 
     if not sess.has_lines():
         try:
             sess.close()
-        except Exception:
+        except Exception:  # nosec B110
             pass
         used = (summary or {}).get("tiles_used")
         run = getattr(ctx, "run", None)
@@ -196,7 +196,7 @@ def review_lost(ctx, sess) -> None:
         ctx.iface.messageBar().pushMessage(
             "Road Extractor", "The review layer was removed. The lines are gone.",
             Qgis.MessageLevel.Warning, 10)
-    except Exception:
+    except Exception:  # nosec B110
         pass
     if ctx.current_board.startswith("RV-") or ctx.dialogs.get("RV-Exit") is not None:
         ctx.close_dialog("RV-Exit")
@@ -534,7 +534,10 @@ class MapOverlays:
         self.iface = iface
         self._dead = False
         self._sess: Optional[ReviewSession] = None
-        mk = lambda n: self._mk(n)
+
+        def mk(n):
+            return self._mk(n)
+
         self.pill = mk("mapPill")
         self.chip = mk("mapChip")
         self.legend = _own_mouse(_Legend(self.host))
@@ -566,7 +569,7 @@ class MapOverlays:
         try:
             signal.connect(slot)
             self._hooks.append((signal, slot))
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _on_message_bar(self) -> None:
@@ -1616,7 +1619,7 @@ class RvExport(ReviewScreen):
         if ov is not None:
             try:
                 ov.hide_toast()
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         s = self.sess
         if s is None:

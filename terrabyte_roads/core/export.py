@@ -243,7 +243,7 @@ def documents_folder() -> Path:
         d = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
         if d and Path(d).is_dir():
             return Path(d)
-    except Exception:
+    except Exception:  # nosec B110
         pass
     d2 = Path.home() / "Documents"
     return d2 if d2.is_dir() else Path.home()

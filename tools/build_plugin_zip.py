@@ -2,8 +2,8 @@
 """Build the installable plugin zip: dist/terrabyte_roads-<version>.zip
 
 The zip contains the ``terrabyte_roads/`` folder only (what QGIS's "Install from ZIP" expects) and a MANIFEST.json
-with the SHA-256 of every file. Caches, compiled files and model files are never included; the model runs in
-TerraByte's cloud service. Works on Windows, macOS and Linux:
+with the SHA-256 of every file, written as ``sha256:<hex>``. Caches, compiled files and model files are never included;
+the model runs in TerraByte's cloud service. Works on Windows, macOS and Linux:
 
     python tools/build_plugin_zip.py [--out dist]
 """
@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "terrabyte_roads"
 EXCLUDE_DIRS = {"__pycache__", ".pytest_cache"}
+DIGEST_PREFIX = "sha256:"
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".ckpt", ".pt", ".pth", ".onnx", ".zip", ".gpkg-journal"}
 
 
@@ -52,7 +53,8 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     zpath = out / f"terrabyte_roads-{version()}.zip"
     manifest = {"version": version(),
-                "files": {rel.relative_to("terrabyte_roads").as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                "files": {rel.relative_to("terrabyte_roads").as_posix():
+                          DIGEST_PREFIX + hashlib.sha256(p.read_bytes()).hexdigest()
                           for p, rel in selected if rel.name != "MANIFEST.json"}}
     manifest_bytes = json.dumps(manifest, indent=1, sort_keys=True).encode("utf-8")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:

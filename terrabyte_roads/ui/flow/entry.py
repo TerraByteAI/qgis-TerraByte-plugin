@@ -43,7 +43,7 @@ def open_plugin_manager(iface: Any) -> bool:
         if hasattr(pmi, "showPluginManager"):
             pmi.showPluginManager()
             return True
-    except Exception:
+    except Exception:  # nosec B110
         pass
     try:
         from qgis.PyQt.QtGui import QAction
@@ -52,7 +52,7 @@ def open_plugin_manager(iface: Any) -> bool:
         if act is not None:
             act.trigger()
             return True
-    except Exception:
+    except Exception:  # nosec B110
         pass
     log("could not open the QGIS Plugin Manager")
     return False
@@ -522,7 +522,10 @@ def legal_links_html(lead: str = "By continuing you accept the", underline: bool
     """The given opening words, then "the Terms and the Privacy Policy." with both links (terms.TERMS_URL,
     terms.PRIVACY_URL)."""
     deco = "underline" if underline else "none"
-    a = lambda u, t: f'<a href="{u}" style="color:{theme.ACCENT};text-decoration:{deco}">{t}</a>'
+
+    def a(u, t):
+        return f'<a href="{u}" style="color:{theme.ACCENT};text-decoration:{deco}">{t}</a>'
+
     return f"{lead} {a(terms.TERMS_URL, 'Terms')} and the {a(terms.PRIVACY_URL, 'Privacy Policy')}."
 
 

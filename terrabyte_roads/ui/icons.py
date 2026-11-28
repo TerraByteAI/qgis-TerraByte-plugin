@@ -119,24 +119,6 @@ def checkmark_url(colour: str = "#160d24") -> str:
 _png_cache: dict = {}
 
 
-def png_url(name: str, size: int = 16, colour: str = "#aaa4b5", stroke: Optional[float] = None) -> str:
-    """Path of a PNG render of an icon, for style sheet ``image: url(...)`` (combo-box arrows and the like)."""
-    key = (name, size, colour, stroke)
-    f = _png_cache.get(key)
-    if f is None or not Path(f).exists():
-        import tempfile
-
-        d = icon_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        f = str(d / f"{name}-{size}-{_css_colour(colour).lstrip('#')}-{stroke or 0}.png")
-        pixmap(name, size, colour, stroke, ratio=2.0).save(f, "PNG")
-        _png_cache[key] = f
-    return f.replace("\\", "/")
-
-
-_png_cache: dict = {}
-
-
 def png_url(name: str, size: int = 14, colour: str = "#f7f5fb", stroke: Optional[float] = None) -> str:
     """A rendered icon saved as a PNG in the temp folder, for QSS ``image: url(...)`` (combo-box arrows etc.)."""
     key = (name, size, colour, stroke)

@@ -1,8 +1,9 @@
 """Is the installed copy of the plugin complete and of one version?
 
 An in-place upgrade over an older build can fail half way on Windows (files held open by the old build), leaving a
-mix of new and old files.  The ZIP builder writes ``MANIFEST.json`` (file name -> sha256) into the package; at load the
-files are compared with it.  A source checkout has no manifest and is not checked.
+mix of new and old files.  The ZIP builder writes ``MANIFEST.json`` (file name -> ``sha256:<hex digest>``) into the
+package; at load the files are compared with it (a bare hex digest, as older builds wrote, is read the same way).  A
+source checkout has no manifest and is not checked.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import List
 
 MANIFEST = "MANIFEST.json"
+DIGEST_PREFIX = "sha256:"
 MESSAGE = ("Road Extractor did not update completely. 1. In Plugins > Installed, untick TerraByte Road Extractor. "
            "2. Restart QGIS. 3. Plugins > Install from ZIP, choose the ZIP. 4. Tick TerraByte Road Extractor again.")
 
@@ -40,8 +42,11 @@ def problems(pkg_dir: Path) -> List[str]:
     bad = []
     for name, digest in sorted(files.items()):
         p = pkg_dir / name
+        want = str(digest)
+        if want.startswith(DIGEST_PREFIX):
+            want = want[len(DIGEST_PREFIX):]
         try:
-            if not p.is_file() or sha256_of(p) != digest:
+            if not p.is_file() or sha256_of(p) != want:
                 bad.append(name)
         except OSError:
             bad.append(name)
@@ -83,6 +88,6 @@ class IncompletePlugin:
             if self.dock is not None:
                 self.iface.removeDockWidget(self.dock)
                 self.dock.deleteLater()
-        except Exception:
+        except Exception:  # nosec B110
             pass
         self.dock = None

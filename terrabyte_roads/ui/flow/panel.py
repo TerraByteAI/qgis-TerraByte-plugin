@@ -406,7 +406,7 @@ class RoadExtractorPanel(QDockWidget):
                 for sa in cur.findChildren(FitScrollArea):
                     sa._fit()
                 cur.updateGeometry()
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def hideEvent(self, event) -> None:

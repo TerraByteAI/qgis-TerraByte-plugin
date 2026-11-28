@@ -45,7 +45,7 @@ def card_dialog(dlg) -> None:
     for hook in list(DIALOG_HOOKS):
         try:
             hook(dlg)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
 

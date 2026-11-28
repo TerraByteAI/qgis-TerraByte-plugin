@@ -29,7 +29,7 @@ ON_RASTER_GONE = {
 
 def review_layer_ids(project=None) -> List[str]:
     prj = project or QgsProject.instance()
-    return [l.id() for l in prj.mapLayers().values() if l.customProperty(PROP)]
+    return [lyr.id() for lyr in prj.mapLayers().values() if lyr.customProperty(PROP)]
 
 
 def _forget_in_snapping(prj, ids) -> None:
@@ -37,13 +37,13 @@ def _forget_in_snapping(prj, ids) -> None:
     never meets a dangling reference."""
     try:
         cfg = prj.snappingConfig()
-        gone = [l for l in list(cfg.individualLayerSettings().keys()) if l is None or l.id() in ids]
+        gone = [lyr for lyr in list(cfg.individualLayerSettings().keys()) if lyr is None or lyr.id() in ids]
         if not gone:
             return
-        for l in gone:
-            cfg.removeLayers([l]) if hasattr(cfg, "removeLayers") else None
+        for lyr in gone:
+            cfg.removeLayers([lyr]) if hasattr(cfg, "removeLayers") else None
         prj.setSnappingConfig(cfg)
-    except Exception:
+    except Exception:  # nosec B110
         pass
 
 
@@ -58,9 +58,9 @@ def remove_stale(project=None) -> int:
     for g in root.findGroups():
         if g.name() == GROUP_NAME or g.customProperty(PROP):
             ids.update(g.findLayerIds())
-    for l in prj.mapLayers().values():
-        if l.providerType() == "memory" and l.name().endswith("(review)") and l.customProperty(PROP) is None:
-            ids.add(l.id())
+    for lyr in prj.mapLayers().values():
+        if lyr.providerType() == "memory" and lyr.name().endswith("(review)") and lyr.customProperty(PROP) is None:
+            ids.add(lyr.id())
     ids = sorted(ids)
     if ids:
         _forget_in_snapping(prj, set(ids))
@@ -100,7 +100,7 @@ def report_charge(ctx, run_id: str, after: int = 0, tries: int = CHARGE_POLLS, d
             n = int(used)
             text = f"Stopped run: TerraByte charged {tile_cost_label(n)}." if n else "Stopped run: TerraByte charged no tiles."
             c.iface.messageBar().pushMessage("Road Extractor", text, Qgis.MessageLevel.Info, 10)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def ask():
@@ -109,7 +109,7 @@ def report_charge(ctx, run_id: str, after: int = 0, tries: int = CHARGE_POLLS, d
             return
         try:
             c.client.events(run_id, after, 10, ok=got, err=lambda _e: None)
-        except Exception:
+        except Exception:  # nosec B110
             pass
     QTimer.singleShot(delay_ms, ask)
 
@@ -144,7 +144,7 @@ class ProjectGuard(QObject):
             if remove_stale():
                 self.ctx.iface.messageBar().pushMessage(
                     "Road Extractor", "The lines of an unfinished review were not kept.", Qgis.MessageLevel.Info, 8)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _schedule_reset(self) -> None:
@@ -165,7 +165,7 @@ class ProjectGuard(QObject):
                     ctx.run.stop()
                     ctx.run.release_file()
                 QTimer.singleShot(0, self._imagery_gone)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _imagery_gone(self) -> None:
@@ -192,7 +192,7 @@ class ProjectGuard(QObject):
                     s.refresh()
                     return
             extract.refuse_stale_imagery(ctx)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _reset(self) -> None:
@@ -211,7 +211,7 @@ class ProjectGuard(QObject):
                         run.stop_quietly()
                         note = f"Run stopped: the project changed. {RAN_ONLY}"
                         report_charge(ctx, run.run_id, getattr(run, "_after", 0))
-                except Exception:
+                except Exception:  # nosec B110
                     pass
             ctx.imagery = ctx.area = None
             for k in ("last_export", "layer_id", "imagery_check"):
@@ -225,7 +225,7 @@ class ProjectGuard(QObject):
                 ctx.go("EX-Start")
             if note:
                 ctx.iface.messageBar().pushMessage("Road Extractor", note, Qgis.MessageLevel.Warning, 12)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _on_clearing(self) -> None:
@@ -239,7 +239,7 @@ class ProjectGuard(QObject):
                     from . import extract
 
                     extract.clear_overlay(ctx)
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         self._schedule_reset()
         if getattr(ctx, "review", None) is None:
@@ -258,6 +258,6 @@ class ProjectGuard(QObject):
             if ctx.current_board.startswith("RV-") or ctx.dialogs.get("RV-Exit") is not None:
                 ctx.close_dialog("RV-Exit")
                 ctx.go("EX-Start")
-        except Exception:
+        except Exception:  # nosec B110
             pass
 

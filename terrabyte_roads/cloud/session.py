@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-TOKEN_KEY = "cloud/token"
+SETTINGS_KEY = "cloud/token"
 
 
 class TokenStore:
@@ -17,11 +17,11 @@ class TokenStore:
 
     def get(self) -> str:
         s, p = self._s()
-        return str(s.value(p + TOKEN_KEY, "") or "")
+        return str(s.value(p + SETTINGS_KEY, "") or "")
 
     def set(self, token: str) -> None:
         s, p = self._s()
-        s.setValue(p + TOKEN_KEY, token or "")
+        s.setValue(p + SETTINGS_KEY, token or "")
 
     def clear(self) -> None:
         self.set("")

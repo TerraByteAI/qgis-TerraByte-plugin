@@ -119,7 +119,7 @@ class ReviewSession(QObject):
         self._deb.timeout.connect(self._apply_filters)
         self._clip = self._area_clip()
         self._build_layers()
-        self._layer_ids = [l.id() for l in list(self.layers.values()) + [self.layer]]
+        self._layer_ids = [vl.id() for vl in list(self.layers.values()) + [self.layer]]
         self._watch_removal()
         self._load_lines(self._clip_lines(result.get("lines") or []))
         self._begin_editing()
@@ -145,7 +145,7 @@ class ReviewSession(QObject):
         if clip is None:
             return lines
         out: List[Dict[str, Any]] = []
-        next_id = max([int(l["id"]) for l in lines] + [0]) + 1
+        next_id = max([int(rec["id"]) for rec in lines] + [0]) + 1
         for ln in lines:
             pts = ln["points"]
             g = QgsGeometry.fromPolylineXY(self.to_map(pts))
@@ -214,7 +214,7 @@ class ReviewSession(QObject):
                 return
             tc.addCoordinateOperation(src, dst, ops[0].proj)
             prj.setTransformContext(tc)
-        except Exception:
+        except Exception:  # nosec B110
             pass
 
     def _build_layers(self) -> None:
@@ -331,7 +331,7 @@ class ReviewSession(QObject):
                 me._check_selection()
                 me._refresh_bands()
                 me.changed.emit()
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         QTimer.singleShot(0, fire)
 
@@ -365,7 +365,7 @@ class ReviewSession(QObject):
     def unique_lines(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """A tile delivered twice (a resumed run) must replace its lines, not add to them.  A line that repeats
         another exactly (same class, same points, either direction) is dropped, and line ids are made unique."""
-        seen, ids, out, nxt = set(), set(), [], max([int(l["id"]) for l in lines] + [0]) + 1
+        seen, ids, out, nxt = set(), set(), [], max([int(rec["id"]) for rec in lines] + [0]) + 1
         for ln in lines:
             pts = tuple((round(float(p[0]), 3), round(float(p[1]), 3)) for p in ln["points"])
             key = (int(ln["class_id"]), min(pts, pts[::-1]))
@@ -394,7 +394,7 @@ class ReviewSession(QObject):
             f.setAttributes([int(ln["id"]), theme.CLASS_NAMES.get(cid, f"class_{cid}"), cid, round(length, 2)])
             feats.append(f)
         self.layer.dataProvider().addFeatures(feats)
-        self._next_id = max([int(l["id"]) for l in lines] + [0]) + 1
+        self._next_id = max([int(rec["id"]) for rec in lines] + [0]) + 1
         self._dirty = True
 
     @property
@@ -447,22 +447,22 @@ class ReviewSession(QObject):
         return ln["length_m"] >= max(self.min_len_m, MIN_LINE_M) and self.class_on.get(ln["class_id"], True)
 
     def visible_lines(self) -> List[Dict[str, Any]]:
-        return [l for l in self.lines.values() if self.visible(l)]
+        return [rec for rec in self.lines.values() if self.visible(rec)]
 
     def counts(self) -> Dict[str, Any]:
         ls = list(self.lines.values())
-        base = [l for l in ls if l["length_m"] >= max(self.min_len_m, MIN_LINE_M)]
+        base = [rec for rec in ls if rec["length_m"] >= max(self.min_len_m, MIN_LINE_M)]
         len_hidden = len(ls) - len(base)
         km_by = {c: 0.0 for c in range(1, 8)}
         n_by = {c: 0 for c in range(1, 8)}
-        for l in base:
-            km_by[l["class_id"]] = km_by.get(l["class_id"], 0.0) + l["length_m"] / 1000.0
-            n_by[l["class_id"]] = n_by.get(l["class_id"], 0) + 1
-        vis = [l for l in base if self.class_on.get(l["class_id"], True)]
+        for rec in base:
+            km_by[rec["class_id"]] = km_by.get(rec["class_id"], 0.0) + rec["length_m"] / 1000.0
+            n_by[rec["class_id"]] = n_by.get(rec["class_id"], 0) + 1
+        vis = [rec for rec in base if self.class_on.get(rec["class_id"], True)]
         return {"total": len(ls), "len_hidden": len_hidden,
                 "km_by_class": km_by, "lines_by_class": n_by,
-                "lines": len(vis), "km": sum(l["length_m"] for l in vis) / 1000.0,
-                "all_by_class": {c: sum(1 for l in ls if l["class_id"] == c) for c in range(1, 8)}}
+                "lines": len(vis), "km": sum(rec["length_m"] for rec in vis) / 1000.0,
+                "all_by_class": {c: sum(1 for rec in ls if rec["class_id"] == c) for c in range(1, 8)}}
 
     @property
     def tiles_count(self) -> int:
@@ -569,16 +569,16 @@ class ReviewSession(QObject):
         """Nearest visible line within ``tolerance`` (in the run's CRS; hidden lines can't be picked)."""
         best, bid = tolerance, None
         pt = QgsGeometry.fromPointXY(p)
-        for l in self.lines.values():
-            if not self.visible(l):
+        for rec in self.lines.values():
+            if not self.visible(rec):
                 continue
-            bb = QgsRectangle(l["bbox"])
+            bb = QgsRectangle(rec["bbox"])
             bb.grow(tolerance)
             if not bb.contains(p):
                 continue
-            d = l["geom"].distance(pt)
+            d = rec["geom"].distance(pt)
             if d <= best:
-                best, bid = d, l["line_id"]
+                best, bid = d, rec["line_id"]
         return bid
 
     def pick_at(self, canvas_pt: QgsPointXY, px: int = 12) -> Optional[int]:
@@ -734,7 +734,7 @@ class ReviewSession(QObject):
         name = (name or self.export_name or default_layer_name()).strip() or default_layer_name()
         fmt = fmt or self.export_format
         folder = folder or self.export_folder
-        taken = [l.name() for l in QgsProject.instance().mapLayers().values()]
+        taken = [vl.name() for vl in QgsProject.instance().mapLayers().values()]
         return export_mod.unique_target(folder, name, fmt, taken)
 
     def output_path(self, name: str, fmt: str) -> Path:
@@ -751,14 +751,14 @@ class ReviewSession(QObject):
         fmt = fmt or self.export_format
         add = self.export_add_to_map if add_to_map is None else add_to_map
         rows, by = [], {c: 0.0 for c in range(1, 8)}
-        for l in self.visible_lines():
-            pts = l["geom"].asPolyline()
-            if len(pts) < 2 or l["length_m"] < MIN_LINE_M:
+        for rec in self.visible_lines():
+            pts = rec["geom"].asPolyline()
+            if len(pts) < 2 or rec["length_m"] < MIN_LINE_M:
                 continue
-            cid = int(l["class_id"])
-            by[cid] = by.get(cid, 0.0) + l["length_m"] / 1000.0
+            cid = int(rec["class_id"])
+            by[cid] = by.get(cid, 0.0) + rec["length_m"] / 1000.0
             rows.append({"coords": [(p.x(), p.y()) for p in pts], "class_id": cid,
-                         "class_name": theme.CLASS_NAMES.get(cid, f"class_{cid}"), "length_m": l["length_m"]})
+                         "class_name": theme.CLASS_NAMES.get(cid, f"class_{cid}"), "length_m": rec["length_m"]})
         try:
             final_name, path = self.resolve_target(name, fmt, folder)
         except Exception as e:
@@ -893,13 +893,13 @@ class ReviewSession(QObject):
         prj = QgsProject.instance()
         try:
             self.layer.rollBack()
-        except Exception:
+        except Exception:  # nosec B110
             pass
         root = prj.layerTreeRoot()
         if self.group is not None:
             try:
                 root.removeChildNode(self.group)
-            except Exception:
+            except Exception:  # nosec B110
                 pass
         prj.removeMapLayers([i for i in self._layer_ids if prj.mapLayer(i) is not None])
         self.layers.clear()
