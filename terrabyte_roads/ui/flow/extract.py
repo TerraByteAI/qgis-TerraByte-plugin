@@ -148,9 +148,10 @@ def run_gate(run, leave: bool = True) -> bool:
             run.imagery = info
             return True
     if leave:
-        run.dispose()
         if ctx.run is run:
-            ctx.run = None
+            let_go_of_run(ctx)
+        else:
+            run.dispose()
         ctx.extras.pop("layer_id", None)
         ctx.imagery = ctx.area = None
         refuse_stale_imagery(ctx)
@@ -1665,7 +1666,8 @@ def _show_left(screen, run) -> None:
     account (``RunController.with_upload_left``); hidden without a real value or once nothing is left to run."""
     ctx = screen.ctx
     done = run.tiles_done
-    own = (run.elapsed_s / done) if (done >= 2 and run.elapsed_s) else None
+    pace = getattr(run, "extract_pace", None)
+    own = pace() if callable(pace) else ((run.elapsed_s / done) if (done >= 2 and run.elapsed_s) else None)
     secs = (estimate.left_seconds(ctx.settings, ctx.meta, run.tiles_total - done, run.eta_s, own)
             if run.running else None)
     if run.running:
@@ -1900,9 +1902,7 @@ def wire_run(ctx, run: RunController) -> None:
             clear_overlay(c)
             c.go("EX-Failed", kind="deleted")
         elif kind == "no_imagery":
-            run.dispose()
-            c.run = None
-            clear_overlay(c)
+            let_go_of_run(c)
             c.area = None
             name = c.imagery.name if c.imagery is not None else "the imagery"
             c.extras["draw_note"] = f"That area of {name} holds no imagery. Nothing was charged."
@@ -1918,9 +1918,7 @@ def wire_run(ctx, run: RunController) -> None:
                 cc = ref()
                 if cc is None or cc.run is not run:
                     return
-                run.dispose()
-                cc.run = None
-                clear_overlay(cc)
+                let_go_of_run(cc)
                 cc.go("EX-Setup")
             c.go("EN-BeforeStart",
                  on_agree=lambda: (run.begin() if not run.run_id else run.retry_start()), on_decline=declined,
@@ -1960,7 +1958,7 @@ def after_run_end(c, run: RunController, state: str) -> None:
         return
     if state in ("done", "stopped"):
         if run.tiles_done == 0:
-            clear_overlay(c)
+            let_go_of_run(c)
             c.go("EX-Start")
             return
         open_review(c, run)
@@ -2523,7 +2521,7 @@ class ExRunning(_RunScreen):
         self._close_stop_dialog()
         if run is not None:
             run.end_taken = run.ends
-        clear_overlay(ctx)
+        let_go_of_run(ctx)
         ctx.go("EX-Start")
         if proceed is not None:
             QTimer.singleShot(0, proceed)
@@ -2749,6 +2747,24 @@ def guard_run_soon(ctx) -> None:
     QTimer.singleShot(0, look)
 
 
+def let_go_of_run(ctx) -> None:
+    """The one place a run that ended or was dismissed is let go: its controller is disposed (nothing of it is
+    followed, uploaded or shown any more), ``ctx.run`` is cleared, its marks leave the map, and the leave guard looks
+    again (it holds only for a run really in flight, a card really holding charged lines, or a review).  Every way out
+    of a run's screens comes here: a run that could not start (Exit), busy (Exit), nothing to review, New area, Run
+    the area again, Leave without them, Leave."""
+    run = getattr(ctx, "run", None)
+    if run is not None:
+        try:
+            run.dispose()
+        except RuntimeError:
+            pass
+        ctx.run = None
+    clear_overlay(ctx)
+    guard_run_soon(ctx)
+    guard_card_soon(ctx)
+
+
 def guard_card_soon(ctx) -> None:
     """The leave guard looks again, after this turn of the event loop, at whether the run's card holds the only
     copy of charged lines."""
@@ -2795,6 +2811,27 @@ UNREACHABLE_TRY_AGAIN = "Couldn't reach TerraByte. Check your connection, then t
 GONE_ON_TEXT = ("Keep what finished stops it and shows the lines of the tiles that finished, and Run the area again stops "
                 "it and runs the area anew.")
 AGAIN_CHARGED_TEXT = "Run the area again charges its tiles again."
+BACK_HEADING = "The connection is back"
+ENDED_HEADING = "The run ended"
+
+
+def elapsed_words(run) -> str:
+    """How long the run had run, as a duration ("45 s", "3 min 45 s", "1 h 2 min"), so it is not read as a time of
+    day."""
+    try:
+        end = run._t_end if run._t_end is not None else time.time()
+        s = int(max(0.0, end - run._t0))
+    except (AttributeError, TypeError):
+        return run.elapsed_text()
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        m, r = divmod(s, 60)
+        return f"{m} min {r} s" if r else f"{m} min"
+    h, m = divmod(s // 60, 60)
+    return f"{h} h {m} min" if m else f"{h} h"
+
+
 STATUS_RETRY_S = 10.0
 STATUS_TRIES = 60
 CARD_LEAVE_TITLE = "Keep what finished?"
@@ -2816,7 +2853,7 @@ def ended_text(run) -> str:
     used = None if getattr(run, "charge_pending", False) else run.tiles_used
     held = run.tiles_held
     if used is not None and int(used) > 0 and held < int(used):
-        tail = " Keep what finished shows those." if held else ""
+        tail = " Keep what finished shows the lines that are here." if held else ""
         return partial_text(int(used), held) + tail + " A run that ended can't be resumed."
     if used is None:
         charge = "TerraByte charges only the tiles that finished."
@@ -2987,11 +3024,7 @@ class ExFailed(_RunScreen):
         if d is not None:
             d._left = True
             d.accept()
-        run = ctx.run
-        if run is not None:
-            run.dispose()
-            ctx.run = None
-        clear_overlay(ctx)
+        let_go_of_run(ctx)
         ctx.go("EX-Start")
         if proceed is not None:
             QTimer.singleShot(0, proceed)
@@ -3079,14 +3112,15 @@ class ExFailed(_RunScreen):
         self.shown_kind = kind
         self.where.setVisible(kind in ("connection", "stopped"))
         self.hint.setVisible(True)
-        el = run.elapsed_text()
+        el = elapsed_words(run)
         link = f"<a href='mailto' style='color:{theme.ACCENT}; text-decoration:none'>Email {SUPPORT_EMAIL}</a>"
-        lead = "Check your connection, then try again." if kind == "connection" else ""
-        self.hint.setText(f"{lead} Still stuck? {link}".strip())
         ended = getattr(run, "end_confirmed", True) or getattr(run, "stop_answered", False)
+        back = getattr(self, "_dropped", False) and (ended or getattr(run, "going_on_there", False))
+        lead = "Check your connection, then try again." if kind == "connection" and not back else ""
+        self.hint.setText(f"{lead} Still stuck? {link}".strip())
         if kind == "connection" and getattr(run, "stop_unreachable", False) and getattr(run, "streaming", False):
             self.heading.setText("The connection dropped")
-            self.body.setText(f"Your connection to TerraByte dropped at {el}. TerraByte could not be reached to stop "
+            self.body.setText(f"Your connection to TerraByte dropped after {el}. TerraByte could not be reached to stop "
                               f"the run: it stops by itself about {_stream_wait_text(self.ctx)} after the last tile it "
                               f"got, and charges only the tiles it finished.")
         elif kind == "connection" and not ended:
@@ -3094,15 +3128,15 @@ class ExFailed(_RunScreen):
                          if getattr(run, "stop_unreachable", False) else "The run may still be going on there")
             if getattr(run, "going_on_there", False):
                 unreached = "TerraByte can be reached again, and the run is still going on there"
-            self.heading.setText("The connection dropped")
-            self.body.setText(f"Your connection to TerraByte dropped at {el}. {unreached}: {GONE_ON_TEXT}")
+            self.heading.setText(BACK_HEADING if back else "The connection dropped")
+            self.body.setText(f"Your connection to TerraByte dropped after {el}. {unreached}: {GONE_ON_TEXT}")
         elif kind == "connection" and getattr(self, "_dropped", False):
-            self.heading.setText("The connection dropped")
-            self.body.setText(f"Your connection to TerraByte dropped at {el}, and the run ended there meanwhile. "
+            self.heading.setText(ENDED_HEADING)
+            self.body.setText(f"Your connection to TerraByte dropped after {el}, and the run ended there meanwhile. "
                               f"{ended_text(run)}")
         elif kind in ("connection", "stopped"):
             self.heading.setText("The connection dropped" if kind == "connection" else "The run stopped")
-            self.body.setText(f"The run stopped at {el}. {ended_text(run)}")
+            self.body.setText(f"The run stopped after {el}. {ended_text(run)}")
         elif kind == "nothing":
             n_used = int(self.ctx.extras.get("nothing_tiles", 0) or 0)
             self.heading.setText("No lines found in this area")
@@ -3123,7 +3157,7 @@ class ExFailed(_RunScreen):
             held = " " + RESERVED_BACK if run.run_id and run.run_id in RELEASING else ""
             self.body.setText(_clean(err.message if err else "") + " Nothing was started and no tiles were used." + held)
         col = theme.WARNING
-        icons.set_label_icon(self.heading_icon, "wifi-off" if kind == "connection" else "alert-triangle",
+        icons.set_label_icon(self.heading_icon, "wifi-off" if kind == "connection" and not back else "alert-triangle",
                              18, col, 1.8)
         self.alert.setStyleSheet(f"QFrame#failAlert{{border:1px solid rgba(245,158,11,0.4);"
                                  f" background:rgba(245,158,11,0.10); border-radius:12px;}}")
@@ -3171,7 +3205,7 @@ class ExFailed(_RunScreen):
             self._bind(self.primary, self.try_again)
             self.secondary.setText("Exit")
             self.secondary.setEnabled(True)
-            self._bind(self.secondary, lambda: (self._let_go_of_run(), ctx.go("EX-Start")))
+            self._bind(self.secondary, self.exit_card)
         if getattr(self, "_busy", False):
             self.primary.setEnabled(False)
             self.secondary.setEnabled(False)
@@ -3185,9 +3219,7 @@ class ExFailed(_RunScreen):
         if run is None or ctx.current_board != "EX-Failed":
             return
         area = run.area
-        run.dispose()
-        ctx.run = None
-        clear_overlay(ctx)
+        let_go_of_run(ctx)
         if not imagery_in_project(ctx):
             refuse_stale_imagery(ctx)
             return
@@ -3198,7 +3230,7 @@ class ExFailed(_RunScreen):
         """After a run with no lines, New area starts empty (no earlier rectangle, Next disabled)."""
         ctx = self.ctx
         ctx.area = None
-        clear_overlay(ctx)
+        let_go_of_run(ctx)
         ctx.go(board)
 
     def _say(self, text: str) -> None:
@@ -3262,6 +3294,13 @@ class ExFailed(_RunScreen):
             release_reservation(self.ctx, rid, run)
         except Exception as e:
             log(f"Left run {rid}: Stop not sent ({type(e).__name__})", Qgis.MessageLevel.Warning)
+
+    def exit_card(self) -> None:
+        """Exit on a run that could not start (or busy): its reservation is given back, and the run is let go through
+        the one place."""
+        self._let_go_of_run()
+        let_go_of_run(self.ctx)
+        self.ctx.go("EX-Start")
 
     def try_again(self) -> None:
         run = self.ctx.run

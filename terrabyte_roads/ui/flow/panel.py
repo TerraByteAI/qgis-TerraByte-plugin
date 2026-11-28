@@ -18,7 +18,7 @@ from ..widgets import DIALOG_HOOKS, Screen, button, hbox, label, track, vbox
 from . import registry
 from .brand import logo_pixmap
 
-HOLD_MS = {"EX-Setup": 600, "EX-Running": 600, "EX-Failed": 600, "EN-BeforeStart": 600}
+HOLD_MS = {"EX-Setup": 600, "EX-Running": 600, "EX-Failed": 600, "EN-BeforeStart": 600, "RV-Keep": 600}
 GUARD_SPAN_S = 30.0
 OFFSET_DECAY_MS_PER_S = 1.0
 TRUST_MIN_MS = 150.0

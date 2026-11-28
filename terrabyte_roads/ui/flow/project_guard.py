@@ -211,16 +211,14 @@ class ProjectGuard(QObject):
                         run.stop_quietly()
                         note = f"Run stopped: the project changed. {RAN_ONLY}"
                         report_charge(ctx, run.run_id, getattr(run, "_after", 0))
-                    run.dispose()
                 except Exception:
                     pass
-                ctx.run = None
             ctx.imagery = ctx.area = None
             for k in ("last_export", "layer_id", "imagery_check"):
                 ctx.extras.pop(k, None)
             from . import extract
 
-            extract.clear_overlay(ctx)
+            extract.let_go_of_run(ctx)
             board = ctx.current_board
             if board.startswith(("EX-", "RV-")) and getattr(ctx, "signed_in", False):
                 ctx.close_dialog("RV-Exit")

@@ -256,6 +256,10 @@ class FlowController(QObject):
         self.account_changed.emit()
 
     def sign_out_local(self) -> None:
+        if getattr(self, "run", None) is not None:
+            from .extract import let_go_of_run
+
+            let_go_of_run(self)
         self.tokens.clear()
         self.account = None
         self._retry.stop()

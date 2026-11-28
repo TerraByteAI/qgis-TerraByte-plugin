@@ -293,6 +293,12 @@ class AccountDialog(SettingsShell):
                                  f"border-top:1px solid {theme.HAIRLINE};}}")
         link_color(self.legal, theme.ACCENT)
         lay.addWidget(self.legal)
+        from ...core.version import plugin_version
+
+        self.version_line = label(f"Road Extractor {plugin_version()}", muted=True, name="versionLine")
+        self.version_line.setStyleSheet("font-size:12px;")
+        self.version_line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.version_line)
         ctx.account_changed.connect(self.refresh)
         self.refresh()
         if ctx.account is None and not ctx.account_loading:

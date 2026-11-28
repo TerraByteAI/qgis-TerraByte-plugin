@@ -320,6 +320,7 @@ class RunController(QObject):
         self._stop_sending = False
         self._following = True
         self._ever_started = False
+        self._t_extract0: Optional[float] = None
         self._end_waiters: List[Tuple[Any, Any]] = []
         self._charge_until = 0.0
 
@@ -364,7 +365,7 @@ class RunController(QObject):
             return None
         from . import estimate
 
-        own = (self.elapsed_s / self.tiles_done) if (self.tiles_done >= 2 and self.elapsed_s) else None
+        own = self.extract_pace()
         left = estimate.left_seconds(self.ctx.settings, getattr(self.ctx, "meta", None), todo, None, own)
         return self.with_upload_left(left)
 
@@ -665,7 +666,8 @@ class RunController(QObject):
                 "run_data_deleted": "deleted"}.get(err.code, "network" if err.code == "network_error" else "other")
         if kind in ("network", "other") and self.run_id and not self._ever_started and not self.tiles_done:
             release_reservation(self.ctx, self.run_id, self)
-        self.state = "idle" if self.tiles_done == 0 and not self.run_id else self.state
+        if self.state in ("uploading", "extracting"):
+            self.state = "failed" if self._ever_started else "idle"
         self._t_end = time.time()
         detail = (err.extra or {}).get("detail")
         if detail and not str(err.code).startswith("http_"):
@@ -982,6 +984,7 @@ class RunController(QObject):
 
     def _started(self, res) -> None:
         self._ever_started = True
+        self._t_extract0 = time.time()
         self.state = "extracting"
         self.phase.emit("extracting")
         self.changed.emit()
@@ -1302,6 +1305,17 @@ class RunController(QObject):
             return
         self._following, self._net_fail = True, 0
         self._poll()
+
+    def extract_pace(self) -> Optional[float]:
+        """Seconds per finished tile of this run's extraction: the service's ``elapsed_s`` when it sends one, else the
+        plugin's own clock since the start; None before two tiles finished."""
+        done = self.tiles_done
+        if done < 2:
+            return None
+        if self.elapsed_s:
+            return self.elapsed_s / done
+        t0 = self._t_extract0
+        return (time.time() - t0) / done if t0 else None
 
     @property
     def tiles_held(self) -> int:
