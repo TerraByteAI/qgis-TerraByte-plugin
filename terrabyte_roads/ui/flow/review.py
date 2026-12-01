@@ -1,11 +1,8 @@
-"""Review screens: RV-Keep, RV-Export, RV-Exit (dialog), RV-Recap.
-
-Screens read and drive the ``ReviewSession`` held in ``ctx.review`` (see review_session.py).
-"""
+"""Review, edit and export extracted road lines."""
 from __future__ import annotations
 
+import math
 import os
-import re
 import sys
 import traceback
 import weakref
@@ -13,9 +10,11 @@ from typing import Any, Dict, List, Optional
 
 from qgis.core import Qgis, QgsProject, QgsRasterLayer
 from qgis.PyQt.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
-from qgis.PyQt.QtGui import QColor, QGuiApplication, QPainter, QPen, QValidator
-from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit,
-                                 QFileDialog, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QWidget)
+from qgis.PyQt.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QTransform
+from qgis.PyQt.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
+                                 QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
+                                 QPushButton, QScrollArea, QSizePolicy, QStyle,
+                                 QStyleOptionButton, QToolTip, QWidget)
 
 from ...core import export as export_mod
 from .. import icons, theme
@@ -72,54 +71,6 @@ def stopped_note(used: int, planned: int) -> str:
             else f"The run stopped early: {_plural(used, 'tile', 'tiles')} charged.")
 
 
-MIN_TIP = "Drop lines shorter than this. 0 keeps every line."
-MIN_LEN_MAX_M = 10000.0
-MIN_LEN_PATTERN = r"^\d{0,5}([.,]\d{0,2})?$"
-MIN_LEN_ERROR = f"Only 0 to {count(MIN_LEN_MAX_M)} m is taken."
-
-
-def parse_min_len(text: str) -> Optional[float]:
-    """The metres typed in the minimum-length field, or None when it is not a length from 0 to MIN_LEN_MAX_M
-    (an empty field is 0: every line kept)."""
-    t = (text or "").strip().replace(",", ".")
-    if not t:
-        return 0.0
-    if not re.fullmatch(r"\d+(\.\d*)?|\.\d+", t):
-        return None
-    v = float(t)
-    return v if 0.0 <= v <= MIN_LEN_MAX_M else None
-
-
-def min_len_text(m: float) -> str:
-    """'25', '1.5': the minimum length as the field shows it."""
-    return f"{m:g}"
-
-
-def is_min_len_text(text: str) -> bool:
-    """A text the minimum-length field may show: a length from 0 to MIN_LEN_MAX_M with at most two decimals
-    (empty is 0, shown as a grey 0).  Every such text is the length the filter uses; no other text is ever shown."""
-    return re.fullmatch(MIN_LEN_PATTERN, text or "") is not None and parse_min_len(text) is not None
-
-
-class MinLenValidator(QValidator):
-    """The minimum-length field takes a key, a paste or a value set from outside (an accessibility tool's
-    "set value") only when the whole text it makes is a length from 0 to MIN_LEN_MAX_M (``is_min_len_text``); anything
-    else is refused whole (Invalid, never Intermediate: "-", "abc", the fifth 9 of 99999, "10001", "."), so the field
-    never shows a text the filter does not use.  ``on_refused`` is called on each refusal: the field then says
-    MIN_LEN_ERROR."""
-
-    def __init__(self, parent=None, on_refused=None):
-        super().__init__(parent)
-        self.on_refused = on_refused
-
-    def validate(self, text, pos):
-        if is_min_len_text(text):
-            return QValidator.State.Acceptable, text, pos
-        if self.on_refused is not None:
-            self.on_refused()
-        return QValidator.State.Invalid, text, pos
-
-
 def review_chip_text(sess) -> str:
     """The map chip on Keep: 'Area · 2.0 km² · 33 tiles'.  The area is the drawn one, as Draw, the run check and
     the map label gave it (the image's own area for "Use whole image", the drawn one for a rectangle), not the ground
@@ -128,6 +79,8 @@ def review_chip_text(sess) -> str:
     return f"Area · {km2_label(km)} · {sess.tiles_words()}" if km else sess.tiles_words()
 
 
+GAP_STEP_M, GAP_MAX_M = 0.5, 12.0
+GAP_DEBOUNCE_MS = 150
 NO_PLACE_TEXT = "Couldn't place this run's lines on the map. The details are in the Road Extractor message log."
 
 
@@ -156,7 +109,7 @@ def teardown(ctx) -> None:
 
 
 def start_review(ctx, result: Dict[str, Any], summary: Optional[Dict[str, Any]] = None) -> None:
-    """Open RV-Keep on a run result (called by the extract screens when a run ends)."""
+    """Show the run results with the review session ready for export."""
     teardown(ctx)
     try:
         sess = ReviewSession(ctx, result, summary)
@@ -180,7 +133,7 @@ def start_review(ctx, result: Dict[str, Any], summary: Optional[Dict[str, Any]] 
     ctx.review = sess
     _guard(ctx)
     sess.lost.connect(lambda: review_lost(ctx, sess))
-    ctx.go("RV-Keep")
+    ctx.go("RV-Keep", direct_export=True)
 
 
 def review_lost(ctx, sess) -> None:
@@ -236,15 +189,14 @@ def _unguard(ctx) -> None:
 
 
 def _enforce(ctx, board: str) -> None:
-    """The panel moved to another screen (its key given) while the review is still open: go back to RV-Keep or
-    end the review."""
+    """Resolve navigation away from an open review by returning to it or closing it."""
     if ctx is None:
         return
     s = getattr(ctx, "review", None)
     if s is None or s.closed or ctx.current_board.startswith(("RV-", "ST-")):
         return
     if board in _KEEP_BACK and s.has_lines():
-        ctx.go("RV-Keep")
+        ctx.go("RV-Keep", direct_export=True)
     else:
         teardown(ctx)
 
@@ -287,12 +239,7 @@ def chip_button(text: str, kbds: List[str] = (), *, primary: bool = False, name:
                 tooltip: str = "", danger: bool = False, height: int = 34, stacked: bool = False,
                 icon: Optional[str] = None, icon_size: int = 15, icon_stroke: Optional[float] = None,
                 trailing_icon: Optional[str] = None, plain_row: bool = False) -> QPushButton:
-    """A button from the design with its icon and <kbd> chips (sizes from the design's CSS).
-
-    * ``stacked`` (58 px tiles): icon top left, chip top right, label bottom left, radius 10, padding 8 / 10.
-    * primary (lavender, 44 px pill): icon, label, chip on the right.
-    * otherwise a 34 px outlined pill: icon, label (500), chips, optional trailing chevron.
-    * ``plain_row`` (38 px rows inside a card): transparent, label 13 / 400."""
+    """Create a review button with an icon and keyboard shortcut labels."""
     from ..widgets import PillButton
 
     b = QPushButton(text) if (stacked or danger or plain_row) else PillButton(text)
@@ -394,20 +341,6 @@ class _NoDoubleClick(QObject):
         return ev.type() == QEvent.Type.MouseButtonDblClick
 
 
-class _FocusOut(QObject):
-    """Leaving the minimum-length field by Tab or a click elsewhere, also when its text did not change (Qt 6 then
-    sends no editingFinished)."""
-
-    def __init__(self, parent, on_out):
-        super().__init__(parent)
-        self._on_out = on_out
-
-    def eventFilter(self, o, ev):
-        if ev.type() == QEvent.Type.FocusOut:
-            self._on_out()
-        return False
-
-
 class _RearmFilter(QObject):
     """Coming back to the panel (mouse in, click, focus) or to the QGIS window puts the review tool back on the
     canvas, the way the draw screen does for its rectangle tool.  The filter sits on the screen and the panel only (the
@@ -468,7 +401,7 @@ def _remove_filters(refs, flt) -> None:
 
 
 class _Legend(QFrame):
-    """Map legend: swatches from the design's SVG icons, mono 10 px caps labels, 18 px rows."""
+    """Show the line-class legend as an overlay on the map."""
 
     def __init__(self, canvas):
         super().__init__(canvas)
@@ -513,19 +446,7 @@ def _fmt_len(m: float) -> str:
 
 
 class MapOverlays:
-    """Pill (bottom centre), chip and legend (bottom left) drawn over the QGIS canvas, plus the review's own
-    "Delete line" chip, line tag and "1 line deleted · Undo" toast.
-
-    The overlays are children of the canvas's viewport, not of the canvas: Qt exposes a scroll area (the canvas is a
-    QGraphicsView) to assistive tools through its viewport, scroll bars and corner widget only, so a child of the canvas
-    itself would be missing from the accessibility tree and a screen reader could not find "Delete line" or "Undo
-    delete".  They are made when the review opens its first screen (``overlays()``) and destroyed when it ends and at
-    unload (``delete``).  Positions are worked out in the canvas's coordinates and moved onto the viewport by its
-    offset, and each overlay keeps mouse events to itself (``WA_NoMousePropagation``), so a click, a wheel turn or a
-    right click on an overlay never reaches the map tool under it.
-
-    Every hook it makes (canvas signal, message-bar signals, session signals, timers) is undone by ``delete``, and every
-    slot checks it is still alive, so a hook left over after the review ended never calls into a deleted widget."""
+    """Manage map overlays for review controls, area, line classes and status."""
 
     def __init__(self, canvas, iface=None):
         self.canvas = canvas
@@ -534,19 +455,16 @@ class MapOverlays:
         self.iface = iface
         self._dead = False
         self._sess: Optional[ReviewSession] = None
-
-        def mk(n):
-            return self._mk(n)
-
-        self.pill = mk("mapPill")
-        self.chip = mk("mapChip")
+        self.pill = self._mk("mapPill")
+        self.chip = self._mk("mapChip")
+        self.chip.setTextFormat(Qt.TextFormat.PlainText)
         self.legend = _own_mouse(_Legend(self.host))
-        self.tag = mk("mapTag")
+        self.tag = self._mk("mapTag")
         self.tag.setStyleSheet(f"background:rgba(7,8,14,0.82);color:{theme.WARNING};border:1px solid {theme.WARNING};"
                                f"border-radius:2px;font-family:{MONO};font-size:10px;padding:3px 8px;")
         self._tag_pt = None
         self.callout: Optional[QWidget] = None
-        self.line_tag = mk("mapLineTag")
+        self.line_tag = self._mk("mapLineTag")
         self.line_tag.setStyleSheet(f"background:rgba(7,8,14,0.82);color:{theme.ACCENT};border-radius:2px;"
                                     f"border:1px solid rgba(200,173,255,0.45);font-family:{MONO};font-size:10px;"
                                     f"padding:4px 10px;")
@@ -586,7 +504,7 @@ class MapOverlays:
         return caps(lb)
 
     def _mk_delete_chip(self) -> QPushButton:
-        """The red pill: trash icon, "Delete line", the key cap."""
+        """Create the map button and shortcut label for deleting a line."""
         b = _own_mouse(QPushButton("Delete line", self.host))
         b.setObjectName("deleteLineChip")
         set_tip(b, "Delete the whole line. Undo brings it back.")
@@ -675,13 +593,13 @@ class MapOverlays:
         if self._dead:
             return
         s = self._sess
-        ln = s.lines.get(lid) if (s is not None and lid >= 0) else None
+        ln = s.selected_line() if (s is not None and lid >= 0) else None
         if ln is None:
             self._hide_selection()
             return
         self.line_tag.setText(f"{theme.CLASS_NAMES.get(ln['class_id'], 'Line')} · {_fmt_len(ln['length_m'])}")
         self.line_tag.show()
-        self.delete_chip.show()
+        self.delete_chip.setVisible(s.can_delete_selected_line())
         self.line_tag.raise_()
         self.delete_chip.raise_()
         self.place()
@@ -810,11 +728,12 @@ class MapOverlays:
             mv(self.callout, max(0, cw - self.callout.width() - 16), max(0, ch - self.callout.height() - 16))
         s = self._sess
         sel = s.selected_id() if s is not None else None
-        if sel is not None and self.delete_chip.isVisibleTo(self.canvas):
+        if sel is not None and self.line_tag.isVisibleTo(self.canvas):
             a = s.line_anchor_canvas_px(sel)
             if a is not None:
                 self.line_tag.adjustSize()
-                bw, bh = self.delete_chip.width(), self.delete_chip.height()
+                bw = max(self.delete_chip.width(), self.line_tag.width())
+                bh = self.delete_chip.height() if self.delete_chip.isVisibleTo(self.canvas) else 0
                 x = min(max(8, a[0]), max(8, cw - bw - 8))
                 y = a[1] - 12 - bh
                 ty = y - 4 - self.line_tag.height()
@@ -934,7 +853,30 @@ QCheckBox {{ spacing: 0; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid rgba(247,245,251,0.5); border-radius: 3px;
     background: #f7f5fb; }}
 QCheckBox::indicator:checked {{ background: {theme.ACCENT}; border-color: {theme.ACCENT}; image: url({icons.checkmark_url()}); }}
+QCheckBox[reviewMark="true"]::indicator:checked {{ image: none; }}
 """
+
+
+class _ReviewCheckBox(QCheckBox):
+    """Draw the review checkbox's checked state with the bundled close icon."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self.setProperty("reviewMark", True)
+        self._mark = icons.icon("close", 16, "#160d24", 3)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.isChecked():
+            option = QStyleOptionButton()
+            self.initStyleOption(option)
+            indicator = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+            painter = QPainter(self)
+            self._mark.paint(painter, indicator)
+            painter.end()
 
 
 class ReviewScreen(Screen):
@@ -1024,13 +966,41 @@ def _card_title(text: str, name: str = "") -> SectionHeading:
     return h
 
 
+class _ReviewHelpButton(QPushButton):
+    def __init__(self, title: str, name: str, text: str):
+        super().__init__()
+        self.setObjectName(name)
+        self.setAccessibleName(f"About {title.lower()}")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setIcon(QIcon(icons.pixmap("info-circle", 16, theme.TEXT_2, recolor=True)))
+        self.setIconSize(QSize(16, 16))
+        self.setFixedSize(24, 24)
+        self.setStyleSheet(
+            "QPushButton{background:transparent;border:1px solid transparent;border-radius:6px;padding:0;}"
+            f"QPushButton:hover,QPushButton:focus{{border-color:{theme.ACCENT};}}"
+        )
+        set_tip(self, text)
+        self.clicked.connect(self._show_tip)
+
+    def _show_tip(self) -> None:
+        if self.hasFocus():
+            QToolTip.showText(self.mapToGlobal(self.rect().bottomRight()), self.toolTip(), self)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        QTimer.singleShot(0, self._show_tip)
+
+    def focusOutEvent(self, event):
+        QToolTip.hideText()
+        super().focusOutEvent(event)
 
 
-def _passthrough(w: QWidget) -> None:
-    """Let clicks on ``w`` and everything inside it reach the button it is drawn on."""
-    w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-    for c in w.findChildren(QWidget):
-        c.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+def _review_help_heading(title: str, name: str, text: str) -> QHBoxLayout:
+    row = hbox(spacing=6)
+    row.addWidget(_card_title(title, name + "Heading"), 1)
+    row.addWidget(_ReviewHelpButton(title, name + "Info", text))
+    return row
 
 
 class LengthByClass(QFrame):
@@ -1087,61 +1057,186 @@ class RvKeep(ReviewScreen):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.add_nav()
-        row = hbox()
-        self.summary = label("", name="summaryLines", wrap=False)
-        self.summary.setStyleSheet("font-size:15px;font-weight:500;")
-        self.summary_tiles = caps(label("", mono=True, name="summaryTiles", wrap=False))
-        row.addWidget(self.summary, 1)
-        row.addWidget(self.summary_tiles)
-        self.body.addLayout(row)
-        self.summary_note = QLabel()
-        self.summary_note.setObjectName("summaryNote")
-        self.summary_note.setWordWrap(True)
-        self.summary_note.setStyleSheet(f"font-size:12px;color:{theme.WARNING};")
+        display = card(name="mapDisplayCard")
+        display_col = vbox(display, margins=(14, 12, 14, 12), spacing=8)
+        display_header = hbox(spacing=8)
+        display_header.addWidget(_card_title("Map display", "mapDisplayHeading"), 1)
+        self.summary_tiles = label("", muted=True, name="summaryTiles", wrap=False)
+        display_header.addWidget(self.summary_tiles)
+        display_col.addLayout(display_header)
+        self.summary_note = label("", warn=True, name="summaryNote")
         self.summary_note.hide()
-        self.body.addWidget(self.summary_note)
-        c2 = card(name="classesCard")
-        l2 = vbox(c2, margins=(14, 14, 14, 14), spacing=0)
-        h2 = hbox()
-        h2.addWidget(_card_title("Lines to keep"), 1)
-        h2.addWidget(label("KM", mono=True, wrap=False, name="kmTag"))
-        l2.addLayout(h2)
-        l2.addSpacing(8)
+        display_col.addWidget(self.summary_note)
+
+        display_row = hbox(spacing=16)
+        self.vertices_check = _ReviewCheckBox("Show vertices")
+        self.vertices_check.setObjectName("showVerticesCheck")
+        set_tip(self.vertices_check, "Show the vertices of visible lines.")
+        self.tile_grid_check = _ReviewCheckBox("Show tile grid")
+        self.tile_grid_check.setObjectName("showTileGridCheck")
+        set_tip(self.tile_grid_check, "Show the tile boundaries for this run.")
+        for check in (self.vertices_check, self.tile_grid_check):
+            check.setStyleSheet("QCheckBox{spacing:8px;}")
+            check.setMinimumHeight(30)
+            display_row.addWidget(check)
+        display_row.addStretch(1)
+        display_col.addLayout(display_row)
+        self.vertices_check.toggled.connect(self._toggle_vertices)
+        self.tile_grid_check.toggled.connect(self._toggle_tile_grid)
+        display_col.addWidget(hairline())
+        display_col.addWidget(label("Lines to keep", muted=True, wrap=False))
+        class_grid = QGridLayout()
+        class_grid.setHorizontalSpacing(10)
+        class_grid.setVerticalSpacing(2)
+        class_grid.setColumnStretch(0, 1)
+        class_grid.setColumnStretch(1, 1)
         self.class_checks: Dict[int, QCheckBox] = {}
-        self.class_km: Dict[int, QLabel] = {}
-        self.class_rows: Dict[int, QWidget] = {}
+        self.class_labels: Dict[int, QLabel] = {}
         self.class_fx: Dict[int, QGraphicsOpacityEffect] = {}
-        for cid, _k, name, _colour in theme.CLASSES:
+        for index, (cid, _k, name, _colour) in enumerate(theme.CLASSES):
             r = QWidget()
             r.setObjectName(f"classRow_{cid}")
-            rl = hbox(r, spacing=9 - Swatch.PAD)
-            cb = QCheckBox()
+            cb = _ReviewCheckBox()
             cb.setObjectName(f"classCheck_{cid}")
             cb.setAccessibleName(f"Keep {name} lines")
             cb.setChecked(cid not in DEFAULT_OFF)
+            cb.setMinimumHeight(30)
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.setStyleSheet(
+                "QCheckBox{border:1px solid transparent;border-radius:6px;padding:0 4px;}"
+                f"QCheckBox:hover{{background:{theme.ACCENT_BG};}}"
+                f"QCheckBox:focus{{border-color:{theme.ACCENT};}}"
+            )
             cb.toggled.connect(lambda on, c_=cid: self._class_toggled(c_, on))
+            hbox(r, spacing=0).addWidget(cb)
+            contents = hbox(cb, margins=(32, 0, 6, 0), spacing=9 - Swatch.PAD)
             sw = class_swatch(cid, 18, 3)
             nm = label(name, wrap=False, name=f"className_{cid}")
-            nm.setStyleSheet("font-size:14px;font-weight:400;")
-            km = label("0", wrap=False, name=f"classKm_{cid}")
-            km.setStyleSheet(f"font-family:{MONO};font-size:12px;color:{theme.TEXT_2};")
-            for w in (cb, sw, nm):
-                rl.addWidget(w)
-            rl.addStretch(1)
-            rl.addWidget(km)
-            r.setMinimumHeight(26)
+            for child in (sw, nm):
+                child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                contents.addWidget(child)
+            contents.addStretch(1)
             eff = QGraphicsOpacityEffect(sw)
             sw.setGraphicsEffect(eff)
             self.class_fx[cid] = eff
-            l2.addWidget(r)
-            self.class_checks[cid], self.class_km[cid], self.class_rows[cid] = cb, km, r
-        self.body.addWidget(c2)
+            row, column = divmod(index, 2)
+            class_grid.addWidget(r, row, column)
+            self.class_checks[cid], self.class_labels[cid] = cb, nm
+        display_col.addLayout(class_grid)
+        self.body.addWidget(display)
+
+        cleanup = card(name="boundaryCleanupCard")
+        col = vbox(cleanup, margins=(14, 14, 14, 14), spacing=14)
+        col.addLayout(_review_help_heading(
+            "Boundary stitching", "boundaryStitching",
+            "Joins line ends that meet across a tile edge.\n"
+            "Export keeps the joins you apply.",
+        ))
+        budget = hbox(spacing=6)
+        budget.addWidget(label("Stitching gap", wrap=False, name="cleanupGapCaption"))
+        budget.addSpacing(2)
+        self._cleanup_gap_m: Optional[float] = None
+        self.cleanup_gap = QDoubleSpinBox()
+        self.cleanup_gap.setObjectName("cleanupGapSpin")
+        self.cleanup_gap.setAccessibleName("Maximum gap in metres")
+        self.cleanup_gap.setRange(0.01, GAP_MAX_M)
+        self.cleanup_gap.setDecimals(2)
+        self.cleanup_gap.setSingleStep(GAP_STEP_M)
+        self.cleanup_gap.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.cleanup_gap.setFixedSize(52, 34)
+        self.cleanup_gap.setStyleSheet(
+            f"QDoubleSpinBox{{background:{theme.BG_DIALOG};color:{theme.TEXT};"
+            f"border:1px solid {theme.BORDER_STRONG};border-top-left-radius:6px;border-bottom-left-radius:6px;"
+            f"border-right:none;padding:5px 4px 5px 7px;}}"
+            f"QDoubleSpinBox:disabled{{color:{theme.TEXT_2};}}"
+        )
+        self.cleanup_gap.setKeyboardTracking(False)
+        set_tip(self.cleanup_gap, "Default: 12 inference pixels, up to 4 m. Use the arrows to change it.")
+        gap_input = hbox(spacing=0)
+        gap_input.addWidget(self.cleanup_gap)
+        arrows = vbox(spacing=0)
+        down = icons.icon("chevron-down", 12, theme.TEXT)
+        up = QIcon(down.pixmap(QSize(12, 12)).transformed(QTransform().rotate(180)))
+        self.cleanup_gap_up = QPushButton()
+        self.cleanup_gap_down = QPushButton()
+        for control, name, icon, tip, corner, direction in (
+            (self.cleanup_gap_up, "cleanupGapUp", up, "Widen the gap", "top", 1),
+            (self.cleanup_gap_down, "cleanupGapDown", down, "Narrow the gap", "bottom", -1),
+        ):
+            control.setObjectName(name)
+            control.setIcon(icon)
+            control.setIconSize(QSize(12, 12))
+            control.setFixedSize(22, 17)
+            control.setAutoRepeat(True)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            control.setAccessibleName(tip)
+            control.setStyleSheet(
+                f"QPushButton{{background:{theme.BG_DIALOG};border:1px solid {theme.BORDER_STRONG};"
+                f"border-{corner}-right-radius:6px;{'border-bottom:none;' if corner == 'top' else ''}}}"
+                f"QPushButton:hover{{background:{theme.ACCENT_BG_STRONG};}}"
+                f"QPushButton:disabled{{background:{theme.BG_DIALOG};}}"
+            )
+            set_tip(control, tip)
+            control.clicked.connect(lambda _=False, d=direction: self._step_gap(d))
+            arrows.addWidget(control)
+        gap_input.addLayout(arrows)
+        gap_input.addSpacing(5)
+        gap_input.addWidget(label("m", muted=True, wrap=False, name="cleanupGapUnit"))
+        budget.addLayout(gap_input)
+        budget.addStretch(1)
+        self.cleanup_undo = button("Undo", name="cleanupUndoButton")
+        self.cleanup_undo.setAccessibleName("Undo stitching")
+        self.cleanup_undo.setMinimumHeight(34)
+        self.cleanup_undo.clicked.connect(self._undo)
+        self.cleanup_undo.setEnabled(False)
+        budget.addWidget(self.cleanup_undo)
+        self.cleanup_apply = button("Stitch", name="cleanupApplyButton")
+        self.cleanup_apply.setMinimumHeight(34)
+        self.cleanup_apply.clicked.connect(self._apply_cleanup)
+        budget.addWidget(self.cleanup_apply)
+        col.addLayout(budget)
+        views = hbox(spacing=0)
+        self.cleanup_views = QButtonGroup(self)
+        self.cleanup_original = QPushButton("Original")
+        self.cleanup_stitched = QPushButton("Stitched")
+        for control, name, corners, tip in (
+            (self.cleanup_original, "cleanupOriginalButton", "left", "View the lines before stitching. Export keeps any joins you applied."),
+            (self.cleanup_stitched, "cleanupStitchedButton", "right", "View the lines with the joins in place."),
+        ):
+            control.setObjectName(name)
+            control.setCheckable(True)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            control.setMinimumHeight(32)
+            control.setStyleSheet(
+                f"QPushButton{{background:{theme.BG_DIALOG};color:{theme.TEXT_2};"
+                f"border:1px solid {theme.BORDER_STRONG};border-top-{corners}-radius:8px;"
+                f"border-bottom-{corners}-radius:8px;padding:4px 12px;}}"
+                f"QPushButton:checked{{background:{theme.ACCENT_BG_STRONG};color:{theme.TEXT};"
+                f"border-color:{theme.ACCENT};font-weight:600;}}"
+                f"QPushButton:focus{{border-color:{theme.TEXT};}}"
+            )
+            set_tip(control, tip)
+            self.cleanup_views.addButton(control)
+            views.addWidget(control, 1)
+        self.cleanup_stitched.setChecked(True)
+        col.addLayout(views)
+        self.cleanup_status = label("", muted=True, name="cleanupStatusLabel")
+        col.addWidget(self.cleanup_status)
+        self.cleanup_gap.valueChanged.connect(self._set_gap)
+        self._gap_timer = QTimer(self)
+        self._gap_timer.setSingleShot(True)
+        self._gap_timer.setInterval(GAP_DEBOUNCE_MS)
+        self._gap_timer.timeout.connect(self._refresh_cleanup)
+        self.cleanup_stitched.toggled.connect(self._refresh_cleanup)
+        self.body.addWidget(cleanup)
         c4 = card(name="removeCard")
         l4 = vbox(c4, margins=(14, 14, 14, 14), spacing=8)
-        l4.addWidget(_card_title("Remove lines"))
-        self.remove_hint = label("Click a line on the map, then press Delete to remove the whole line. "
-                                 "Undo brings it back.", muted=True, name="removeHint")
-        self.remove_hint.setStyleSheet(f"font-size:13px;color:{theme.TEXT_2};")
+        l4.addLayout(_review_help_heading(
+            "Remove lines", "removeLines",
+            "Click a line on the map, then press Delete to remove the whole line. Undo brings it back.",
+        ))
+        self.remove_hint = label("", muted=True, name="removeHint")
+        self.remove_hint.hide()
         l4.addWidget(self.remove_hint)
         self.delete_row = QWidget()
         self.delete_row.setObjectName("deleteSelectedRow")
@@ -1185,7 +1280,7 @@ class RvKeep(ReviewScreen):
         self.undo_link = QPushButton("Undo")
         self.undo_link.setObjectName("undoLink")
         self.undo_link.setCursor(Qt.CursorShape.PointingHandCursor)
-        set_tip(self.undo_link, "Bring back the last deleted line")
+        set_tip(self.undo_link, "Undo the last line edit")
         self.undo_link.setStyleSheet(f"QPushButton{{border:none;background:transparent;padding:0;color:{theme.ACCENT};"
                                      f"font-size:13px;font-weight:500;text-decoration:underline;}}")
         self.undo_link.clicked.connect(self._undo)
@@ -1195,65 +1290,15 @@ class RvKeep(ReviewScreen):
         l4.addWidget(self.deleted_row)
         self.deleted_row.hide()
         self.body.addWidget(c4)
-        self.min_toggle = QPushButton()
-        self.min_toggle.setObjectName("minLengthToggle")
-        self.min_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.min_toggle.setFixedHeight(44)
-        self.min_toggle.setAccessibleName("Minimum length")
-        self.min_toggle.setToolTip(MIN_TIP)
-        self.min_toggle.setStyleSheet(f"QPushButton{{background:{theme.CARD_BG};border:1px solid {theme.HAIRLINE};"
-                                      f"border-radius:12px;}}")
-        tl = hbox(self.min_toggle, margins=(14, 0, 12, 0), spacing=10)
-        head = SectionHeading("Minimum length")
-        head.text.setText("Minimum length")
-        caps(head.text)
-        self.min_value = label("0 m", wrap=False, name="minLengthValue")
-        self.min_value.setStyleSheet(f"font-family:{MONO};font-size:12px;color:{theme.TEXT_2};")
-        self.min_chevron = _icon_label("chevron-down", 14, theme.TEXT_2, 1.8)
-        tl.addWidget(head, 1)
-        tl.addWidget(self.min_value)
-        tl.addWidget(self.min_chevron)
-        _passthrough(head)
-        _passthrough(self.min_value)
-        self.min_toggle.clicked.connect(lambda: self.set_min_open(not self.min_body.isVisibleTo(self)))
-        self.body.addWidget(self.min_toggle)
-        self.min_body = card(name="minLengthCard")
-        l3 = vbox(self.min_body, margins=(14, 12, 14, 12))
-        r3 = hbox(spacing=8)
-        r3.addWidget(label("Drop lines shorter than", wrap=False, name="minLengthLabel"))
-        self.min_input = QLineEdit("0")
-        self.min_input.setObjectName("minLengthInput")
-        self.min_input.setAccessibleName("Drop lines shorter than, in metres")
-        self.min_input.setAccessibleDescription("0 keeps every line.")
-        self.min_input.setFixedWidth(52)
-        self.min_input.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.min_input.setPlaceholderText("0")
-        self.min_input.setValidator(MinLenValidator(self.min_input, on_refused=self._min_rejected))
-        self.min_input.setMaxLength(8)
-        self.min_input.textChanged.connect(self._min_changed)
-        self.min_input.editingFinished.connect(self._min_done)
-        self.min_input.installEventFilter(_FocusOut(self.min_input, self._min_done))
-        r3.addWidget(self.min_input)
-        r3.addWidget(label("m", wrap=False, name="minLengthUnit"))
-        r3.addStretch(1)
-        self.min_hidden = label("", name="minLengthHidden", wrap=False)
-        self.min_hidden.setStyleSheet(f"font-family:{MONO};font-size:12px;color:{theme.TEXT_2};")
-        r3.addWidget(self.min_hidden)
-        l3.addLayout(r3)
-        self.min_error = label("", name="minLengthError")
-        self.min_error.setStyleSheet(f"font-size:12px;color:{theme.WARNING};")
-        self.min_error.hide()
-        l3.addWidget(self.min_error)
-        self.body.addWidget(self.min_body)
-        self.min_body.hide()
         self.body.addStretch(1)
         self.exit_btn = secondary_pill("Exit", "exitButton")
         self.exit_btn.clicked.connect(lambda: ctx.go("RV-Exit"))
         self.next_btn = primary_pill("Next", "nextButton")
         self.next_btn.installEventFilter(_NoDoubleClick(self.next_btn))
-        self.next_btn.clicked.connect(lambda: ctx.go("RV-Export"))
+        self.next_btn.clicked.connect(self._open_export)
         self.footer.addWidget(self.exit_btn)
         self.footer.addWidget(self.next_btn, 1)
+        self.direct_export = False
         self._bound = None
         self._rearm = _RearmFilter(self)
         self._rearm_on: List[Any] = []
@@ -1312,9 +1357,16 @@ class RvKeep(ReviewScreen):
             s.rearm()
             self._sync_tool_hint()
 
-    def set_min_open(self, on: bool) -> None:
-        self.min_body.setVisible(on)
-        self.min_toggle.setAccessibleDescription(f"{'Expanded' if on else 'Collapsed'}. {MIN_TIP}")
+    def on_panel_hidden(self) -> None:
+        s = self.sess
+        if s is not None and not s.closed:
+            s.set_display_active(False)
+
+    def on_panel_shown(self) -> None:
+        s = self.sess
+        if s is not None and not s.closed:
+            s.set_display_active(True)
+            self._refresh_cleanup()
 
     def _unbind(self) -> None:
         old, self._bound = self._bound, None
@@ -1332,40 +1384,139 @@ class RvKeep(ReviewScreen):
             except (RuntimeError, TypeError):
                 pass
 
+    def _refresh_cleanup(self, *_args) -> None:
+        s = self._bound
+        if s is None or s.closed or s.step != "keep":
+            return
+        gap = self._cleanup_gap_m
+        if gap is None:
+            self.cleanup_gap.blockSignals(True)
+            self.cleanup_gap.setValue(s.boundary_auto_gap_m)
+            self.cleanup_gap.blockSignals(False)
+        self._sync_gap_arrows()
+        joins = s.preview_boundary_cleanup(gap, show=self.cleanup_stitched.isChecked())
+        can_undo = s.can_undo_boundary_cleanup()
+        if joins:
+            status = ""
+        elif can_undo:
+            status = ("Joins applied. No further matches within this gap." if self.cleanup_stitched.isChecked()
+                      else "Showing the original lines. Export uses the applied joins.")
+        else:
+            status = "No matches within this gap."
+        self.cleanup_status.setText(status)
+        self.cleanup_status.setVisible(bool(status))
+        self.cleanup_apply.setEnabled(joins > 0)
+        self.cleanup_undo.setEnabled(can_undo)
+
+    def _set_gap(self, value: float) -> None:
+        """Update the stitching distance and schedule a new preview."""
+        s = self._bound
+        if s is None or s.closed:
+            return
+        self._cleanup_gap_m = None if abs(value - s.boundary_auto_gap_m) < 0.005 else value
+        self._sync_gap_arrows()
+        self._gap_timer.start()
+
+    def _sync_gap_arrows(self) -> None:
+        self.cleanup_gap_up.setEnabled(self.cleanup_gap.value() < GAP_MAX_M - 1e-6)
+        self.cleanup_gap_down.setEnabled(self.cleanup_gap.value() > GAP_STEP_M + 1e-6)
+
+    def _flush_gap(self) -> None:
+        """Update the stitching preview for the current gap before applying it."""
+        if self._gap_timer.isActive():
+            self._gap_timer.stop()
+            self._refresh_cleanup()
+
+    def _step_gap(self, direction: int) -> None:
+        """Move the stitching gap to the next half-metre increment in the given direction."""
+        value = self.cleanup_gap.value()
+        steps = math.floor(value / GAP_STEP_M + 1e-6) + 1 if direction > 0 else math.ceil(value / GAP_STEP_M - 1e-6) - 1
+        self.cleanup_gap.setValue(min(max(steps * GAP_STEP_M, GAP_STEP_M), GAP_MAX_M))
+
+    def _apply_cleanup(self) -> None:
+        self._flush_gap()
+        if self._bound is not None and not self._bound.closed:
+            applied = self._bound.apply_boundary_cleanup()
+            if applied:
+                self.cleanup_stitched.setChecked(True)
+                self.overlays().hide_toast()
+            else:
+                self._refresh_cleanup()
+                if self.cleanup_apply.isEnabled():
+                    self.cleanup_status.setText("Could not apply these joins to the review layer.")
+                    self.cleanup_status.setVisible(True)
+
+    def _toggle_vertices(self, on: bool) -> None:
+        s = self.sess
+        if s is not None and not s.closed:
+            s.set_show_vertices(on)
+
+    def _toggle_tile_grid(self, on: bool) -> None:
+        s = self.sess
+        if s is not None and not s.closed:
+            s.set_show_tile_grid(on)
+
     def _sync_delete(self, *_a) -> None:
         """Delete selected line is on while a line is selected (a selection change emits no ``changed``)."""
         s = self.sess
-        self.delete_btn.setEnabled(s is not None and not s.closed and s.selected_id() is not None)
+        editable = s is not None and not s.closed and s.can_delete_selected_line()
+        self.delete_btn.setEnabled(editable)
+        hint = ""
+        if s is not None and not s.closed and s.selected_id() is not None and not editable:
+            hint = ("Click Stitch to edit this line, or choose Original to edit a source line."
+                    if self.cleanup_stitched.isChecked() else "Choose Stitched to edit the applied line.")
+        self.remove_hint.setText(hint)
+        self.remove_hint.setVisible(bool(hint))
 
     def _delete_selected(self) -> None:
         s = self.sess
-        if s is None or s.closed or s.selected_id() is None:
+        if s is None or s.closed or not s.can_delete_selected_line():
             return
         had_focus = self.delete_btn.hasFocus()
         s.handle_action("delete")
         if had_focus and self.undo_link.isVisibleTo(self) and self.undo_link.isEnabled():
             self.undo_link.setFocus()
 
-    def on_show(self, **kw) -> None:
+    def _open_export(self) -> None:
+        self._flush_gap()
+        self.ctx.go("RV-ExportDialog" if self.direct_export else "RV-Export")
+
+    def on_show(self, direct_export: bool = False, **kw) -> None:
         s = self.sess
         if s is None:
             return
+        self.direct_export = direct_export
+        margins = (20, 16, 20, 12) if direct_export else (14, 14, 14, 8)
+        self.body.setContentsMargins(*margins)
+        self.body.setSpacing(16 if direct_export else 10)
+        self.nav.setVisible(not direct_export)
+        inferred = s.tiles_inferred
+        self.summary_tiles.setText(f"{_plural(inferred, 'tile', 'tiles')} inferred" if inferred is not None else "")
+        self.summary_tiles.setVisible(inferred is not None)
+        note = held_note(s) if s.partial else (stopped_note(s.tiles_charged, s.tiles_planned) if s.stopped else "")
+        self.summary_note.setText(note)
+        self.summary_note.setVisible(bool(note))
+        self.exit_btn.setText("Discard…" if direct_export else "Exit")
+        self.next_btn.setText("Export…" if direct_export else "Next")
         s.step = "keep"
+        for check, on in ((self.vertices_check, s.show_vertices), (self.tile_grid_check, s.show_tile_grid)):
+            check.blockSignals(True)
+            check.setChecked(on)
+            check.blockSignals(False)
+        s.set_display_active(True)
         if self._bound is not s:
             self._unbind()
+            self._cleanup_gap_m = None
+            self.cleanup_stitched.setChecked(True)
             self._bound = s
             s.changed.connect(self.refresh)
             s.tool_state.connect(self._sync_tool_hint)
             s.selection_changed.connect(self._sync_delete)
-        self.min_input.blockSignals(True)
-        self.min_input.setText(min_len_text(s.min_len_m))
-        self.min_input.blockSignals(False)
-        self._min_say("")
+            s.refresh_display()
         for cid, cb in self.class_checks.items():
             cb.blockSignals(True)
             cb.setChecked(s.class_on[cid])
             cb.blockSignals(False)
-        self.set_min_open(False)
         s.zoom_to_area()
         ov = self.overlays()
         ov.set(chip=review_chip_text(s))
@@ -1378,6 +1529,7 @@ class RvKeep(ReviewScreen):
     def on_hide(self) -> None:
         s = self.sess
         if s is not None and not s.closed:
+            s.set_display_active(False)
             s.deselect()
             s.release_tool()
         self.tool_off.hide()
@@ -1386,28 +1538,20 @@ class RvKeep(ReviewScreen):
         s = self.sess
         if s is None or s.closed:
             return
-        c = s.counts()
-        self.summary.setText(f"{_plural(c['lines'], 'line', 'lines')} · {length_text(c['km'])}")
-        self.summary_tiles.setText(_tiles_caption(s))
-        note = held_note(s) if getattr(s, "partial", False) else (
-            stopped_note(s.tiles_charged, s.tiles_planned) if s.stopped else "")
-        self.summary_note.setText(note)
-        self.summary_note.setVisible(bool(note))
-        for cid in range(1, 8):
-            km = c["km_by_class"].get(cid, 0.0)
-            self.class_km[cid].setText(_fmt_km(km))
+        self.next_btn.setEnabled(not self.direct_export or any(s.visible(line) for line in s.lines.values()))
+        for cid, class_label in self.class_labels.items():
             on = s.class_on[cid]
-            self.class_rows[cid].setStyleSheet("" if on else "QLabel{color:rgba(247,245,251,0.55);}")
+            colour = theme.TEXT if on else theme.TEXT_2
+            class_label.setStyleSheet(f"font-size:14px;color:{colour};")
             self.class_fx[cid].setOpacity(1.0 if on else 0.45)
         n = s.deleted_count
         self._sync_tool_hint()
         self._sync_delete()
+        self._refresh_cleanup()
         self.deleted_row.setVisible(n > 0)
         self.deleted_label.setText(f"<span style=\"font-family:'IBM Plex Mono'\">{count(n)}</span> deleted")
+        self.deleted_label.setVisible(n > 0)
         self.undo_link.setEnabled(s.can_undo())
-        m = s.min_len_m
-        self.min_value.setText(f"{count(m) if m == int(m) else min_len_text(m)} m")
-        self.min_hidden.setText(f"{count(c['len_hidden'])} hidden")
 
     def _undo(self) -> None:
         if self.sess:
@@ -1418,50 +1562,15 @@ class RvKeep(ReviewScreen):
             self.sess.set_class_on(cid, on)
             self.refresh()
 
-    def _min_changed(self, text: str) -> None:
-        """Every text the field takes is a length from 0 to MIN_LEN_MAX_M and is applied at once (an empty
-        field is 0: every line kept).  A text set from code that is not one (the validator does not judge setText) is
-        put back to the length in use, and the field says so: the field and the filter never differ."""
-        s = self.sess
-        if not is_min_len_text(text):
-            self._min_say(MIN_LEN_ERROR)
-            if s is not None:
-                self._min_show(s.min_len_m)
-            return
-        if s is not None:
-            s.set_min_len(parse_min_len(text))
-            self.refresh()
-
-    def _min_rejected(self) -> None:
-        """A key, a paste or a set value the field did not take (a minus sign, a letter, a third decimal, more than
-        MIN_LEN_MAX_M): said under the field until it is left."""
-        self._min_say(MIN_LEN_ERROR)
-
-    def _min_done(self) -> None:
-        """Enter, Tab or a click elsewhere: the field shows the length in use in its plain form ('' and '12.' become
-        '0' and '12', '1,5' becomes '1.5'; the value is the same) and the note under it goes."""
-        self._min_say("")
-        s = self.sess
-        if s is not None and self.min_input.text() != min_len_text(s.min_len_m):
-            self._min_show(s.min_len_m)
-
-    def _min_show(self, m: float) -> None:
-        self.min_input.blockSignals(True)
-        self.min_input.setText(min_len_text(m))
-        self.min_input.blockSignals(False)
-
-    def _min_say(self, text: str) -> None:
-        self.min_error.setText(text)
-        self.min_error.setVisible(bool(text))
-
-
 @registry.screen("RV-Export")
 class RvExport(ReviewScreen):
     step = "export"
 
-    def __init__(self, ctx):
-        super().__init__(ctx)
-        self.add_nav()
+    def __init__(self, ctx, dialog: Optional[QDialog] = None):
+        super().__init__(ctx, dialog)
+        self.dialog = dialog
+        if dialog is None:
+            self.add_nav()
         row = hbox()
         self.summary = label("", name="summaryLines", wrap=False)
         self.summary.setStyleSheet("font-size:15px;font-weight:500;")
@@ -1471,7 +1580,8 @@ class RvExport(ReviewScreen):
         self.body.addLayout(row)
         e = card(name="exportCard")
         el = vbox(e, margins=(14, 14, 14, 14))
-        el.addWidget(_card_title("Export"))
+        if dialog is None:
+            el.addWidget(_card_title("Export"))
         g = hbox(spacing=10)
         col1 = vbox(spacing=5)
         col1.addWidget(caps(label("Layer name", mono=True, wrap=False)))
@@ -1525,16 +1635,31 @@ class RvExport(ReviewScreen):
         self.add_map.setChecked(True)
         self.add_map.toggled.connect(self._add_toggled)
         el.addWidget(self.add_map)
+        self.stitch_first = QCheckBox("")
+        self.stitch_first.setStyleSheet("QCheckBox{font-size:14px;font-weight:400;spacing:8px;}")
+        self.stitch_first.setObjectName("stitchFirstCheck")
+        set_tip(self.stitch_first, "The map previews these joins at tile edges. Leave this on to export what you see.")
+        self.stitch_first.toggled.connect(self._refresh_counts)
+        self.stitch_first.hide()
+        el.addWidget(self.stitch_first)
         self.export_err = label("", danger=True, name="exportError")
         self.export_err.hide()
         el.addWidget(self.export_err)
         self.body.addWidget(e)
-        self.lengths = LengthByClass("lengthCard")
-        self.body.addWidget(self.lengths)
+        if dialog is None:
+            self.lengths = LengthByClass("lengthCard")
+            self.body.addWidget(self.lengths)
         self.body.addStretch(1)
-        self.back_btn = secondary_pill("Back", "backButton", icon="arrow-left")
-        self.back_btn.clicked.connect(lambda: ctx.go("RV-Keep"))
+        if dialog is None:
+            self.back_btn = secondary_pill("Back", "backButton", icon="arrow-left")
+            self.back_btn.clicked.connect(lambda: ctx.go("RV-Keep"))
+        else:
+            self.back_btn = secondary_pill("Cancel", "cancelExportButton")
+            self.back_btn.clicked.connect(dialog.reject)
         self.export_btn = primary_pill("Export", "exportButton", arrow="download")
+        if dialog is not None:
+            self.export_btn.setDefault(True)
+            self.browse_btn.setAutoDefault(False)
         self.export_btn.installEventFilter(_NoDoubleClick(self.export_btn))
         self.export_btn.clicked.connect(self.do_export)
         self.footer.addWidget(self.back_btn)
@@ -1624,8 +1749,9 @@ class RvExport(ReviewScreen):
         s = self.sess
         if s is None:
             return
-        s.step = "export"
-        s.handler = None
+        if self.dialog is None:
+            s.step = "export"
+            s.handler = None
         s.refresh_export_defaults()
         self._loading = True
         self.name_in.setText(s.export_name)
@@ -1633,16 +1759,33 @@ class RvExport(ReviewScreen):
         self.add_map.setChecked(s.export_add_to_map)
         self._loading = False
         self.export_err.hide()
-        ov = self.overlays()
-        ov.set()
-        c = s.counts()
-        self.summary.setText(f"{_plural(c['lines'], 'line', 'lines')} · {length_text(c['km'])}")
         self.summary_tiles.setText(_tiles_caption(s))
-        self.lengths.set_values({cid: (km if s.class_on.get(cid) else 0.0) for cid, km in c["km_by_class"].items()})
-        self.export_btn.setText(f"Export {_plural(c['lines'], 'line', 'lines')}")
-        self.export_btn.setEnabled(c["lines"] > 0)
+        if self.dialog is None:
+            self.overlays().set()
+            s.zoom_to_area()
+        self._sync_stitch_first(checked=True)
         self._refresh_target()
-        s.zoom_to_area()
+
+    def _sync_stitch_first(self, checked: bool) -> None:
+        pending = self.sess.pending_boundary_joins() if self.sess is not None else 0
+        self.stitch_first.setText(f"Stitch the {_plural(pending, 'previewed join', 'previewed joins')} first")
+        self.stitch_first.setVisible(pending > 0)
+        self.stitch_first.blockSignals(True)
+        self.stitch_first.setChecked(checked and pending > 0)
+        self.stitch_first.blockSignals(False)
+        self._refresh_counts()
+
+    def _refresh_counts(self) -> None:
+        s = self.sess
+        if s is None:
+            return
+        counts = s.export_counts(self.stitch_first.isChecked())
+        lines = _plural(counts["lines"], "line", "lines")
+        self.summary.setText(f"{lines} · {length_text(counts['km'])}")
+        self.export_btn.setText(f"Export {lines}")
+        self.export_btn.setEnabled(counts["lines"] > 0)
+        if self.dialog is None:
+            self.lengths.set_values(counts["km_by_class"])
 
     def do_export(self) -> None:
         s = self.sess
@@ -1653,6 +1796,11 @@ class RvExport(ReviewScreen):
         s.export_add_to_map = self.add_map.isChecked()
         self._folder_shown(self.folder_in.text())
         self.export_err.hide()
+        if (self.stitch_first.isVisibleTo(self) and self.stitch_first.isChecked()
+                and s.pending_boundary_joins() and not s.apply_boundary_cleanup()):
+            self._export_failed("Could not stitch the previewed joins. Nothing was exported.",
+                                "apply_boundary_cleanup returned 0 before export")
+            return
         self._exporting = True
         try:
             info = finish_review(self.ctx, s)
@@ -1666,14 +1814,34 @@ class RvExport(ReviewScreen):
         finally:
             self._exporting = False
         if info is not None:
-            self.ctx.go("RV-Recap")
+            if self.dialog is None:
+                self.ctx.go("RV-Recap")
+            else:
+                self.dialog.accept()
+                self.ctx.go("RV-Results")
 
     def _export_failed(self, text: str, detail: str) -> None:
-        """One plain sentence on the card; the driver's or Python's own words go to the message log only.
-        The review, the card and Browse… stay as they are, so the user can pick another folder and press Export again."""
+        """Show the user-facing export error and log the underlying detail."""
         _log(f"Export to {self.sess.export_folder if self.sess else ''} failed: {detail}")
+        self._sync_stitch_first(checked=self.stitch_first.isChecked())
         self.export_err.setText(text)
         self.export_err.show()
+
+
+@registry.dialog("RV-ExportDialog")
+def open_export_dialog(ctx, **kw):
+    if _session(ctx) is None:
+        return None
+    dlg = QDialog(ctx.panel)
+    dlg.setModal(True)
+    dlg.setObjectName("resultsExportDialog")
+    dlg.setWindowTitle("Export road lines")
+    dlg.setStyleSheet(theme.base_qss())
+    dlg.resize(480, 390)
+    dlg.form = RvExport(ctx, dlg)
+    vbox(dlg, spacing=0).addWidget(dlg.form)
+    dlg.form.on_show()
+    return dlg
 
 
 def _log(msg: str) -> None:
@@ -1683,9 +1851,7 @@ def _log(msg: str) -> None:
 
 
 def finish_review(ctx, s: ReviewSession) -> Dict[str, Any]:
-    """Export with the settings as they stand, end the review, remember the result for the recap.  Only the write can
-    fail the export (``ExportError``: the review stays); once the file is written the recap follows whatever else
-    happens, so a hiccup after the write never asks for an export that already happened."""
+    """Export the review lines, close the session and record the saved result."""
     info = s.export()
     try:
         run = getattr(ctx, "run", None)
@@ -1725,6 +1891,9 @@ class ExitDialog(QDialog):
     def __init__(self, ctx, s: ReviewSession, parent=None):
         super().__init__(parent)
         self.ctx, self.s = ctx, s
+        self.direct_export = ctx.current_board == "RV-Results" or (
+            ctx.current_board == "RV-Keep" and ctx.panel.screen("RV-Keep").direct_export
+        )
         self.setWindowTitle("Road Extractor")
         self.setObjectName("flowDialog")
         card_dialog(self)
@@ -1782,7 +1951,7 @@ class ExitDialog(QDialog):
         lay.addWidget(hairline())
         foot = hbox(margins=(24, 16, 24, 20), spacing=10)
         self.discard_btn = button("Discard and exit", outline_danger=True, name="discardButton")
-        self.keep_btn = button("Keep reviewing", name="keepButton")
+        self.keep_btn = button("Keep results" if self.direct_export else "Keep reviewing", name="keepButton")
         self.export_btn = button("Export first", primary=True, name="exportFirstButton")
         self.discard_btn.setStyleSheet("QPushButton{min-height:38px;padding:0 18px;font-size:14px;font-weight:500;}")
         self.keep_btn.setStyleSheet(f"QPushButton{{min-height:38px;padding:0 18px;font-size:14px;font-weight:500;"
@@ -1810,12 +1979,15 @@ class ExitDialog(QDialog):
         self.ctx.after_leave = None
         self.ctx.close_dialog("RV-Exit")
         if self.ctx.review is not None:
-            self.ctx.go("RV-Export")
+            self.ctx.go("RV-ExportDialog" if self.direct_export else "RV-Export")
 
     def discard(self) -> None:
+        from .extract import let_go_of_run
+
         after, self.ctx.after_leave = getattr(self.ctx, "after_leave", None), None
         self.ctx.close_dialog("RV-Exit")
         teardown(self.ctx)
+        let_go_of_run(self.ctx)
         self.ctx.go("EX-Start")
         if after is not None:
             QTimer.singleShot(0, after)

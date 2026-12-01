@@ -1,24 +1,4 @@
-"""Command registry and dispatch for the bridge.
-
-Handlers are plain functions registered with ``@command``. Parameters are bound by
-signature, so an unknown or misspelled parameter is rejected instead of silently
-ignored (pattern borrowed from qgis-mcp)::
-
-    from ..registry import command, CommandError
-
-    @command("list_layers")
-    def list_layers(ctx, type_filter: str = "all", limit: int = 200) -> dict:
-        ...
-        return {"layers": [...], "total": n}
-
-Rules for handlers:
-* run on the QGIS main thread; must return quickly (< ~5 s). Anything slower must
-  start a ``ManagedTask`` (core/tasks.py) and return ``{"task_id": ..., "status": "queued"}``;
-* return a JSON-serialisable dict (no NaN/inf - they are replaced with null);
-* raise ``CommandError(code, message)`` for expected failures (``ERROR_CODES``); any other
-  exception is reported as ``internal`` with the exception text;
-* keep results compact: summaries and IDs, cap lists, never dump full geometries.
-"""
+"""Register and dispatch bridge commands. Handler signatures validate parameters, and longer operations can return a background task ID."""
 from __future__ import annotations
 
 import importlib

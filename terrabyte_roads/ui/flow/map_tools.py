@@ -230,30 +230,26 @@ def _text_entry(w) -> bool:
         (isinstance(w, QComboBox) and w.isEditable())
 
 
-class _DrawKeys(QObject):
-    """While the rectangle tool is the map tool, Backspace and Delete aimed at the map or at the panel are
-    taken here (the ShortcutOverride, so QGIS's own shortcuts never fire, and the key press, so the canvas never
-    passes it on to QGIS).  The same mechanism as the review tool: a filter on the map and on the focus widget when it
-    is in the panel, never on the application; a text box keeps its own keys."""
+class DrawKeys(QObject):
+    """Handle unmodified Backspace and Delete on the map or dock while drawing or previewing an extraction area."""
 
     PROP = "_trb_draw_keys"
 
-    def __init__(self, tool: "DrawAreaTool"):
+    def __init__(self, canvas: QgsMapCanvas, panel: Optional[QWidget]):
         super().__init__()
-        self._tool = weakref.ref(tool)
+        self.canvas = canvas
+        self._panel = weakref.ref(panel) if panel is not None else None
         self._targets: list = []
         self._hooked = False
         self.taken = 0
 
     def _ours(self, obj) -> bool:
-        t = self._tool()
-        if t is None or not isinstance(obj, QWidget) or _text_entry(obj):
+        if not isinstance(obj, QWidget) or _text_entry(obj):
             return False
         try:
-            cv = t.canvas_
-            if obj is cv or cv.isAncestorOf(obj):
+            if obj is self.canvas or self.canvas.isAncestorOf(obj):
                 return True
-            panel = t.panel
+            panel = self._panel() if self._panel is not None else None
             return panel is not None and (obj is panel or panel.isAncestorOf(obj))
         except RuntimeError:
             return False
@@ -288,15 +284,12 @@ class _DrawKeys(QObject):
         self.watch(new)
 
     def attach(self) -> None:
-        t = self._tool()
-        if t is None:
-            return
         if not self._hooked:
             app = QApplication.instance()
             if app is not None:
                 app.focusChanged.connect(self._focus_changed)
                 self._hooked = True
-        self.watch(t.canvas_)
+        self.watch(self.canvas)
         self.watch(QApplication.focusWidget())
 
     def detach(self) -> None:
@@ -335,14 +328,13 @@ class DrawAreaTool(QgsMapTool):
         self.canvas_ = canvas
         self.info = info
         self.tiles_left = tiles_left
-        self.panel = panel
         self.points: List[QgsPointXY] = []
         self.count = 0
         self.area: Optional[AreaChoice] = None
         self.anchor: Optional[QgsPointXY] = None
         self.whole = False
         self.preview = AreaPreview(canvas)
-        self.keys = _DrawKeys(self)
+        self.keys = DrawKeys(canvas, panel)
         self._show_idle_hint()
 
     def geometry(self) -> Optional[QgsGeometry]:

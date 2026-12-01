@@ -1,1 +1,1 @@
-"""The Road Extractor UI flow: panel, dialogs and map tools."""
+"""Panels, dialogs and map tools for Road Extractor."""

@@ -532,8 +532,7 @@ class PillArrowButton(PillButton):
 
 
 class Screen(QWidget):
-    """Base class of every flow screen.  Subclasses set the screen's registry key (e.g. ``EX-Start``) and
-    implement ``set_state``."""
+    """Base widget for dock screens. Subclasses provide a navigation key and handle state updates."""
 
     board = ""
     navigate = pyqtSignal(str, dict)

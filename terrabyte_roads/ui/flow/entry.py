@@ -1,4 +1,4 @@
-"""Entry screens: EN-SignedOut, EN-SignInWait, EN-BeforeStart, EN-Update (+ the Update card)."""
+"""Sign-in, terms notice and update screens for Road Extractor."""
 from __future__ import annotations
 
 from typing import Any, Callable, Optional
@@ -519,14 +519,13 @@ NOTICE_NOTE = "You see this once. Declining sends nothing."
 
 
 def legal_links_html(lead: str = "By continuing you accept the", underline: bool = True) -> str:
-    """The given opening words, then "the Terms and the Privacy Policy." with both links (terms.TERMS_URL,
-    terms.PRIVACY_URL)."""
+    """Render the notice's introduction with links to the terms and privacy policy."""
     deco = "underline" if underline else "none"
 
-    def a(u, t):
-        return f'<a href="{u}" style="color:{theme.ACCENT};text-decoration:{deco}">{t}</a>'
+    def link(url: str, title: str) -> str:
+        return f'<a href="{url}" style="color:{theme.ACCENT};text-decoration:{deco}">{title}</a>'
 
-    return f"{lead} {a(terms.TERMS_URL, 'Terms')} and the {a(terms.PRIVACY_URL, 'Privacy Policy')}."
+    return f"{lead} {link(terms.TERMS_URL, 'Terms')} and the {link(terms.PRIVACY_URL, 'Privacy Policy')}."
 
 
 class BeforeStartDialog(QDialog):

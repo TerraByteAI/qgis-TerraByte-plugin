@@ -1,19 +1,4 @@
-"""The resolution a run runs at (the Start screen's Resolution card), and what follows from it on Draw, the run
-check and the not-enough-tiles page.
-
-The choice lives in ``ctx.extras['resolution']`` (a ``Choice``) for ONE raster layer (its id and file).  It is never put
-on ``ctx.imagery``: that is the layer as the file has it and is replaced by a fresh ``inspect_layer`` in several places
-(Start, the run's gate, the Recap's picker).  So:
-* "New area" on the Recap (same raster) finds the choice and Draw keeps it;
-* picking a different raster (Start or the Recap) finds no choice for it: both fields start again from that raster's
-  own values (the image's resolution from the file, Run at = the image's own);
-* an area is made at the choice (``run_imagery``) and keeps what it was made at (``AreaChoice.gsd_m``, ``image_m``):
-  the run, the run check and the summary line read the area, never the card.
-
-Rules: "Image resolution" in cm per pixel (m per pixel for an image of 1 m or coarser), pre-filled from the file,
-always editable; "Run at": the image's own (pre-selected), 60 cm, 30 cm, Custom (1 cm to 1 m); never finer than the
-image; the image's own is always valid, even coarser than 1 m.
-"""
+"""Choose a valid extraction resolution and estimate its effects on tile dimensions and count."""
 from __future__ import annotations
 
 import math
@@ -93,8 +78,10 @@ class Choice:
     def for_image(cls, info: ImageryInfo) -> "Choice":
         file_m = float(info.gsd_m) if getattr(info, "gsd_in_file", True) and info.gsd_m > 0 else 0.0
         unit = "m" if file_m >= 1.0 - TOL else "cm"
-        return cls(layer_id=info.layer_id, source=info.source, file_m=file_m, unit=unit,
-                   image_text=field_text(file_m, unit) if file_m else "")
+        choice = cls(layer_id=info.layer_id, source=info.source, file_m=file_m, unit=unit,
+                     image_text=field_text(file_m, unit) if file_m else "", pick="0.6")
+        choice.settle_pick()
+        return choice
 
     def belongs_to(self, info: ImageryInfo) -> bool:
         """The same raster layer, file and file value (a file that changed starts again from its own values)."""

@@ -1,10 +1,4 @@
-"""The Extract flow: picking the imagery, drawing the area, the run check, the run and how it ended.
-
-Screens: EX-NoImagery, EX-Start, EX-DrawArea, EX-Setup (the run check), EX-OverBudget, EX-Running, EX-Failed.
-Run state lives in ``ctx.run`` (``cloud/runner.py``), the chosen imagery in ``ctx.imagery``
-(``cloud/grid.ImageryInfo``) and the area in ``ctx.area`` (``cloud/grid.AreaChoice``);
-``ctx.extras['classes_kept']`` holds the kept class ids.
-"""
+"""Coordinate imagery selection, area drawing, extraction and run outcomes."""
 from __future__ import annotations
 
 import os
@@ -15,9 +9,9 @@ from typing import List, Optional
 
 from qgis.core import QgsGeometry, QgsProject, QgsRasterLayer, Qgis
 from qgis.PyQt.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
-from qgis.PyQt.QtGui import QColor, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
+from qgis.PyQt.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                                 QStyledItemDelegate, QVBoxLayout, QWidget)
+                                 QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout, QWidget)
 
 from ...cloud import estimate
 from ...cloud.grid import gsd_label, inspect_layer, side_label, compute_grid, tile_cost_label
@@ -42,18 +36,18 @@ ALL_CLASSES = [c[0] for c in theme.CLASSES]
 
 def project_rasters() -> List[QgsRasterLayer]:
     """All raster layers, file rasters first (the picker lists them first)."""
-    ls = [rlayer for rlayer in QgsProject.instance().mapLayers().values() if isinstance(rlayer, QgsRasterLayer)]
-    return sorted(ls, key=lambda rlayer: (rlayer.providerType() != "gdal", rlayer.name().lower()))
+    ls = [layer for layer in QgsProject.instance().mapLayers().values() if isinstance(layer, QgsRasterLayer)]
+    return sorted(ls, key=lambda layer: (layer.providerType() != "gdal", layer.name().lower()))
 
 
 def file_rasters() -> List[QgsRasterLayer]:
-    return [rlayer for rlayer in project_rasters() if rlayer.providerType() == "gdal" and rlayer.isValid()]
+    return [layer for layer in project_rasters() if layer.providerType() == "gdal" and layer.isValid()]
 
 
 def selected_layer(ctx) -> Optional[QgsRasterLayer]:
     lid = ctx.extras.get("layer_id")
     lyr = QgsProject.instance().mapLayer(lid) if lid else None
-    if isinstance(lyr, QgsRasterLayer):
+    if isinstance(lyr, QgsRasterLayer) and lyr.providerType() == "gdal" and lyr.isValid():
         return lyr
     files = file_rasters()
     if files:
@@ -92,9 +86,9 @@ def zoom_to_imagery(ctx, info=None, only_if_out_of_view: bool = False) -> bool:
 
 def imagery_present(run) -> Optional[QgsRasterLayer]:
     """The project layer the run used (same file or same name), or None if it was removed."""
-    for rlayer in file_rasters():
-        if rlayer.source().split("|")[0] == run.imagery.source or rlayer.name() == run.imagery.name:
-            return rlayer
+    for layer in file_rasters():
+        if layer.source().split("|")[0] == run.imagery.source or layer.name() == run.imagery.name:
+            return layer
     return None
 
 
@@ -194,6 +188,14 @@ def _on_imagery(a, i) -> bool:
     return x0 - 1e-6 <= a.origin[0] <= x1 + 1e-6 and y0 - 1e-6 <= a.origin[1] <= y1 + 1e-6
 
 
+def area_matches_imagery(area, imagery, run_imagery) -> bool:
+    """Check that the selected area uses the current raster and extraction resolution."""
+    return (run_imagery is not None and area.crs == imagery.crs
+            and abs(area.pixel_size - run_imagery.pixel_size) <= 1e-9 * run_imagery.pixel_size
+            and abs(area.gsd_m - run_imagery.gsd_m) <= 1e-9 * run_imagery.gsd_m
+            and (not tuple(area.origin) or _on_imagery(area, imagery)))
+
+
 @registry.alias("EX-Setup")
 def route_setup(ctx, **_kw) -> str:
     a, left = ctx.area, ctx.tiles_left()
@@ -202,10 +204,7 @@ def route_setup(ctx, **_kw) -> str:
         ctx.imagery = ctx.area = None
         return "EX-Start"
     ri = res.run_imagery(ctx) if (a is not None and i is not None) else None
-    if a is not None and i is not None and (ri is None or a.crs != i.crs
-                                            or abs(a.pixel_size - ri.pixel_size) > 1e-9 * ri.pixel_size
-                                            or abs(a.gsd_m - ri.gsd_m) > 1e-9 * ri.gsd_m
-                                            or tuple(a.origin) and not _on_imagery(a, i)):
+    if a is not None and i is not None and not area_matches_imagery(a, i, ri):
         ctx.area = None
         return "EX-DrawArea"
     upper = bool(getattr(a, "upper_bound", False))
@@ -338,8 +337,7 @@ def _row_card(h: int = 38) -> QFrame:
 
 
 def _resolution_row(name: str, on_change, rule_below: bool = False):
-    """'Runs at 60 cm · image is 10 cm' with a Change link (EX-DrawArea, EX-Setup, EX-OverBudget);
-    returns (row, label, Change button)."""
+    """Create a resolution summary row with a Change action."""
     r = QFrame()
     r.setObjectName(name + "Row")
     r.setFixedHeight(38)
@@ -363,15 +361,14 @@ def _resolution_row(name: str, on_change, rule_below: bool = False):
 
 
 def change_resolution(ctx) -> None:
-    """'Change' beside the resolution: back to the Resolution card on Start; the area is cleared."""
+    """Return to resolution setup and clear the current area."""
     ctx.area = None
     clear_overlay(ctx)
     ctx.go("EX-Start")
 
 
 def _recommended_html(a60, link: bool = False) -> str:
-    """'36 tiles at 60 cm (recommended)' with the count in the text colour (the comparison line on Draw, the run
-    check and EX-OverBudget); ``link`` adds 'Change resolution and redraw'."""
+    """Format the tile count at the recommended resolution."""
     txt = f"<span style='color:{theme.TEXT}; font-weight:400'>{res.recommended_count(a60)}</span> (recommended)"
     if link:
         txt += (f". <a href='change' style='color:{theme.ACCENT}; font-weight:500; text-decoration:none'>"
@@ -386,7 +383,7 @@ class LockedSource(QWidget):
         super().__init__()
         self.ctx = ctx
         lay = vbox(self, spacing=6)
-        lay.addWidget(_caption("Imagery and area · locked for this run", "lockedCaption"))
+        lay.addWidget(_caption("Imagery and area", "lockedCaption"))
         row = _row_card()
         h = hbox(row, margins=(12, 0, 12, 0), spacing=10)
         h.addWidget(_svg("image", 15, theme.TEXT_2))
@@ -402,10 +399,10 @@ class LockedSource(QWidget):
 
     def refresh(self) -> None:
         run = self.ctx.run
-        if run is None:
-            return
-        _put(self.name, run.imagery.name)
-        _put(self.spec, f"{_drawn_km2_text(run.area)} · {res_label(run.area.gsd_m)}".upper())
+        imagery = run.imagery if run is not None else self.ctx.imagery
+        area = run.area if run is not None else self.ctx.area
+        _put(self.name, imagery.name if imagery is not None else "")
+        _put(self.spec, f"{_drawn_km2_text(area)} · {res_label(area.gsd_m)}".upper() if area else "")
 
 
 def _drawn_km2_text(area) -> str:
@@ -568,8 +565,8 @@ class _ImageryPicker(Screen):
         cur = self.ctx.extras.get("layer_id")
         self.combo.blockSignals(True)
         self.combo.clear()
-        for rlayer in file_rasters():
-            self.combo.addItem(rlayer.name(), rlayer.id())
+        for layer in file_rasters():
+            self.combo.addItem(layer.name(), layer.id())
         i = self.combo.findData(cur)
         self.combo.setCurrentIndex(max(0, i))
         self.combo.blockSignals(False)
@@ -623,7 +620,7 @@ def _note_row(name: str, icon: str = "info-circle", colour: str = theme.ACCENT, 
 
 
 class _UnitField(QLineEdit):
-    """A 40 px text field with its unit ("cm per pixel") inside on the right."""
+    """A text field with a unit label aligned inside its right edge."""
 
     def __init__(self, name: str, unit: str = "cm per pixel"):
         super().__init__()
@@ -662,37 +659,84 @@ class _OptionDelegate(QStyledItemDelegate):
     """Drop-down items with a muted label on the right ("1 cm to 1 m", "Finer than the image"); an item that is
     off is drawn muted."""
 
+    _PADDING = 10
+    _GAP = 8
+
+    @staticmethod
+    def _hint_font(font):
+        hint_font = QFont(font)
+        hint_font.setPixelSize(12)
+        return hint_font
+
+    def row_width(self, option, index):
+        width = super().sizeHint(option, index).width()
+        hint = index.data(RIGHT_ROLE)
+        if hint:
+            width += self._GAP + QFontMetrics(self._hint_font(option.font)).horizontalAdvance(hint)
+        return width
+
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
-        right = index.data(RIGHT_ROLE)
-        if not right:
+        hint = index.data(RIGHT_ROLE)
+        if not hint:
             return
+        label_width = super().sizeHint(option, index).width()
+        rect = option.rect.adjusted(label_width - self._PADDING + self._GAP, 0, -self._PADDING, 0)
+        if rect.width() <= 0:
+            return
+        font = self._hint_font(option.font)
+        text = QFontMetrics(font).elidedText(hint, Qt.TextElideMode.ElideRight, rect.width())
         painter.save()
         painter.setPen(QColor(170, 164, 181))
-        f = painter.font()
-        f.setPixelSize(12)
-        painter.setFont(f)
-        painter.drawText(option.rect.adjusted(0, 0, -10, 0), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                         str(right))
+        painter.setFont(font)
+        painter.drawText(rect, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), text)
         painter.restore()
 
 
-class ResolutionCard(QFrame):
-    """The Start screen's Resolution card: the image's resolution (from the file, always editable) and the
-    resolution the run runs at.  The state is a ``resolution.Choice`` kept in ``ctx.extras`` for the raster (see
-    ``ui/flow/resolution.py``)."""
+class _RunAtCombo(QComboBox):
+    def showPopup(self):
+        super().showPopup()
+        view = self.view()
+        if not view.isVisible():
+            return
+        popup = view.window()
+        option = QStyleOptionViewItem()
+        option.initFrom(view)
+        option.widget = view
+        option.font = view.font()
+        delegate = self.itemDelegate()
 
-    def __init__(self, on_change=None):
+        content_width = max(delegate.row_width(option, self.model().index(row, 0)) for row in range(self.count()))
+        width = max(popup.width(), content_width + popup.width() - view.viewport().width())
+        available = self.screen().availableGeometry()
+        geometry = popup.geometry()
+        geometry.setWidth(min(width, available.width()))
+        geometry.moveLeft(max(available.left(), min(geometry.left(), available.right() - geometry.width() + 1)))
+        popup.setGeometry(geometry)
+
+
+class ResolutionCard(QFrame):
+    """Edit the raster resolution and select the resolution for extraction."""
+
+    def __init__(self, on_change=None, *, compact=False):
         super().__init__()
         self.setObjectName("resolutionCard")
         self.setProperty("card", True)
         self.on_change = on_change
         self.choice = None
+        self._compact = compact
         self._filling = False
-        lay = vbox(self, margins=(14, 14, 14, 14), spacing=12)
-        lay.addWidget(SectionHeading("Resolution"))
+        margins = (16, 14, 16, 16) if compact else (14, 14, 14, 14)
+        lay = vbox(self, margins=margins, spacing=12)
+        if compact:
+            title = label("Resolution", wrap=False)
+            title.setStyleSheet("font-size:16px; font-weight:600;")
+            lay.addWidget(title)
+        else:
+            lay.addWidget(SectionHeading("Resolution"))
         img = vbox(spacing=6)
         row, self.state_lb = _caption_row("Image resolution", "imageResCaption", "imageResState")
+        self.state_lb.setVisible(not compact)
         img.addLayout(row)
         self.image_in = _UnitField("imageResInput")
         self.image_in.setPlaceholderText("e.g. 10")
@@ -718,14 +762,15 @@ class ResolutionCard(QFrame):
         fh.addStretch(1)
         self.file_w.hide()
         img.addWidget(self.file_w)
-        lay.addLayout(img)
         run = vbox(spacing=6)
         row, _r = _caption_row("Run at", "runAtCaption", "runAtRight")
         run.addLayout(row)
-        self.run_at = QComboBox()
+        self.run_at = _RunAtCombo()
         self.run_at.setObjectName("runAtCombo")
         name_combo(self.run_at, "Run at", "The resolution the run runs at")
         self.run_at.setFixedHeight(40)
+        if compact:
+            self.run_at.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         style_combo_popup(self.run_at)
         self.run_at.setItemDelegate(_OptionDelegate(self.run_at))
         self.run_at.setStyleSheet(
@@ -745,7 +790,16 @@ class ResolutionCard(QFrame):
         self.chevron.setParent(wrap)
         wrap.installEventFilter(_ComboOverlay(wrap, left, self.chevron))
         run.addWidget(wrap)
-        lay.addLayout(run)
+        if compact:
+            img.addStretch(1)
+            run.addStretch(1)
+            fields = hbox(spacing=10)
+            fields.addLayout(img, 1)
+            fields.addLayout(run, 1)
+            lay.addLayout(fields)
+        else:
+            lay.addLayout(img)
+            lay.addLayout(run)
         self.custom_w = QWidget()
         self.custom_w.setObjectName("customBlock")
         cl = vbox(self.custom_w, spacing=6)
@@ -852,6 +906,8 @@ class ResolutionCard(QFrame):
         unit = "m per pixel" if ch.unit == "m" else "cm per pixel"
         self.image_in.set_unit(unit)
         self.image_in.setAccessibleName(f"Image resolution, in {unit}")
+        if self._compact:
+            set_tip(self.image_in, ch.state_label())
         problem = ch.image_problem()
         invalid = problem == res.IMAGE_MIN_TEXT
         self.image_in.set_border("invalid" if invalid else ("accent" if (ch.edited or not ch.file_m) else "normal"))
@@ -871,6 +927,8 @@ class ResolutionCard(QFrame):
             item = model.item(i)
             if key == "own":
                 text, right, on = ch.own_text(), "", True
+                if self._compact and im is not None:
+                    text = f"Image · {res_label(im)}"
             elif key == "custom":
                 off = im is not None and ch.custom_off()
                 text, right, on = "Custom…", (res.FINER_OPTION if off else res.CUSTOM_RANGE), not off
@@ -1062,6 +1120,8 @@ class _RearmFilter(QObject):
                 except RuntimeError:
                     pass
         return False
+
+
 
 
 @registry.screen("EX-DrawArea")
@@ -1481,18 +1541,18 @@ class _SetupBase(Screen):
         self.area_lb.setText(f"{kind} · {km2_label(drawn_km2(a))} · {area_tiles_label(a)}")
 
     def _stat(self, caption: str, value: str, name: str, first: bool = False) -> QWidget:
-        """One cell of the 3-column run-check grid (padding 10, a left rule on all but the first)."""
+        """Add a statistic to the run-check grid."""
         w = QFrame()
         w.setObjectName(name)
         w.setStyleSheet("QFrame#%s{border:none; %s}" % (name, "" if first else f"border-left:1px solid {theme.HAIRLINE};"))
-        cell_lay = vbox(w, margins=(0 if first else 10, 10, 10, 10), spacing=4)
+        cell_layout = vbox(w, margins=(0 if first else 10, 10, 10, 10), spacing=4)
         cap = _caption(caption, name + "Caption")
-        cell_lay.addWidget(cap)
+        cell_layout.addWidget(cap)
         w.caption = cap
         v = label(value, mono=True, wrap=False, name=name + "Value")
         v.setStyleSheet(f"font-family:{theme.FONT_MONO}; font-size:18px; font-weight:500; color:{theme.TEXT};"
                         " border:none;")
-        cell_lay.addWidget(v)
+        cell_layout.addWidget(v)
         w.value = v
         return w
 
@@ -1637,14 +1697,7 @@ class ExSetup(_SetupBase):
         ctx = self.ctx
         if ctx.current_board != "EX-Setup":
             return
-        from ...cloud import terms
-
-        need = terms.notice_needed(ctx)
-        if need:
-            ctx.go("EN-BeforeStart", on_agree=lambda: start_run(ctx), on_decline=None,
-                   terms_updated=need == terms.UPDATED)
-        else:
-            start_run(ctx)
+        request_run(ctx)
 
 
 def _show_takes(screen, tiles: int) -> None:
@@ -1850,6 +1903,18 @@ class ExOverBudget(_SetupBase):
         else:
             self.alert.setText(f"{need} You have {count(left)} left.")
         self.quota_btn.setVisible(over_bal)
+
+
+def request_run(ctx, on_start=None, on_decline=None):
+    """Request agreement to the current terms when needed before creating a run."""
+    from ...cloud import terms
+
+    begin = on_start if on_start is not None else lambda: start_run(ctx)
+    need = terms.notice_needed(ctx)
+    if need:
+        return ctx.go("EN-BeforeStart", on_agree=begin, on_decline=on_decline,
+                      terms_updated=need == terms.UPDATED)
+    return begin()
 
 
 def start_run(ctx) -> Optional[RunController]:
@@ -2250,8 +2315,7 @@ class ExRunning(_RunScreen):
     def __init__(self, ctx):
         super().__init__(ctx)
         lay = _scroll_page(self)
-        self.source = LockedSource(ctx)
-        lay.addWidget(self.source)
+        self.source = ctx.panel.workspace.context
         c = card(name="phaseCard")
         cl = vbox(c, margins=(14, 14, 14, 14), spacing=8)
         cl.addWidget(SectionHeading("Extracting lines"))
@@ -2886,8 +2950,7 @@ class ExFailed(_RunScreen):
         super().__init__(ctx)
         self.kind = "connection"
         lay = _scroll_page(self)
-        self.source = LockedSource(ctx)
-        lay.addWidget(self.source)
+        self.source = ctx.panel.workspace.context
         self.alert = QFrame()
         self.alert.setObjectName("failAlert")
         self.alert.setStyleSheet("QFrame#failAlert{border:1px solid rgba(245,158,11,0.4);"

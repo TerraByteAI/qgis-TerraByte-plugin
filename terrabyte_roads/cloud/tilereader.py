@@ -1,23 +1,4 @@
-"""Reads the tiles of a run off the interface thread.
-
-``TileReader`` is a Python thread that reads the tiles of one batch, in order, at most ``READ_AHEAD`` ahead of the
-upload: the PNG each upload sends (``grid.tile_png_steps``) or, with ``check``, whether the tile holds imagery
-(``grid.tile_rgb_steps`` and ``grid.tile_has_imagery``).  Rotated rasters and every resolution go through the same
-reader.  The main thread (``runner.RunController``) takes ``("tile", row, col, value)`` items from ``out`` and calls
-``taken`` for each to make room for the next; an ``("error", ...)`` item reports a failure and ``("end", ...)``
-always comes last.
-
-Why it is safe beside QGIS:
-* every tile is read through its own GDAL dataset handle, opened and used only in this thread (a GDAL dataset
-  handle must not be shared between threads);
-* it uses GDAL, numpy and zlib only and touches no Qt or QGIS object: this module imports no Qt and no QGIS, and
-  the grid functions it calls import only GDAL;
-* GDAL and numpy release Python's lock while they work, so the interface thread keeps running;
-* ``stop`` is checked between the pieces of a tile (``grid.STEP_SAMPLES``), so the thread ends within one piece.
-  Stop does not wait for it; a run that is let go (a project change, the raster removed, QGIS quitting,
-  ``dispose``) waits for it to leave its piece, at most ``runner.READER_JOIN_S``, so the file is closed when that
-  returns.
-"""
+"""Read a batch of tiles on a worker thread and publish the results for the run controller."""
 from __future__ import annotations
 
 import copy

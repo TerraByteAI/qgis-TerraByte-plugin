@@ -1,20 +1,4 @@
-"""Imagery checks, the run's tile grid and tile reading (all local; nothing is sent from here).
-
-``inspect_layer`` checks a raster layer and describes it as the file has it; ``at_resolution`` gives the imagery as a
-run at the chosen resolution sees it.  A tile is 512 x 512 pixels AT THE RUN'S RESOLUTION.  ``compute_grid`` aligns
-the grid to the raster's pixels, with its top-left corner snapped to a pixel; a rotated raster gets a north-up grid
-over its footprint.  ``area_km2`` is the ground area the tiles cover; ``drawn_km2`` is the ground area of the drawn
-shape on the imagery (the two differ because tiles reach past the shape's edges).  There is ONE mapping between run
-pixels and the map, the grid's ``origin`` and square ``pixel_size`` (``AreaChoice.tile_rect`` for tiling,
-``RunRef.pixel_to_map`` for lines), so a typed resolution changes the scale but never where a pixel is on the map.
-When the raster may mark pixels as empty (nodata, alpha, a mask) the tile count is an upper bound until the run has
-read the tiles and dropped those that are all one colour.
-
-Tiles are read with GDAL (``read_tile_rgb``): at the image's own resolution an exact crop (a rotated raster is warped
-into the tile's square), otherwise built from area means of the source pixels; pixels past the image are black.  The
-means are computed here from a plain full-resolution read (no GDAL resampling, no overviews), so every QGIS gets the
-same bytes: GDAL's warper ``average`` fills a partly covered edge pixel in 3.13 and leaves it empty in 3.8.
-"""
+"""Inspect raster imagery, compute the extraction tile grid and read tiles as RGB or PNG."""
 from __future__ import annotations
 
 import dataclasses

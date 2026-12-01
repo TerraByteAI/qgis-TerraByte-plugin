@@ -1236,9 +1236,7 @@ class RunController(QObject):
         return call
 
     def _at_service_end(self, state: str) -> None:
-        """The service's end of this attempt was read (its phase event included): a done or stopped run's result is
-        fetched now, before any dialog or click, and the service is told to delete it once fetched; any other end is
-        acknowledged at once (the plugin holds the lines of a failed run; nothing_found has none)."""
+        """Record the service's final state and fetch or acknowledge the result."""
         if not self.run_id:
             return
         if state in ("done", "stopped") and self.tiles_done:

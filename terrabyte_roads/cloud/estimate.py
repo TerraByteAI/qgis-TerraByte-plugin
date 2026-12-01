@@ -1,18 +1,4 @@
-"""Time estimates for a run.
-
-A time is shown only when it rests on a real value: the service's ``progress.eta_s`` while a run is running, the
-per-tile time the service publishes in ``/v1/meta`` (``sec_per_tile``), or the runs this plugin has measured (each
-from the Extract click to its lines on screen to keep, upload included).  With none of those ``takes_seconds``
-returns None and no time is shown.
-
-The estimate for a run is fitted from the last HISTORY_N runs the plugin measured and kept in the settings.  It is
-never faster per tile than the service's own figure when the service sends one, never shorter than a remembered run
-of that size or smaller, and has MARGIN added on top, rounded up to whole seconds.  It grows with the tile count: for
-the same history a larger run never gets a shorter estimate.
-
-A large run (``is_large``: from LARGE_RUN_TILES tiles, or an estimate of a minute or more) is one for which the Draw
-screen says roughly how long it takes.
-"""
+"""Estimate extraction time from the service rate, local run history and raster read time."""
 from __future__ import annotations
 
 import json

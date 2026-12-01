@@ -79,8 +79,8 @@ class BridgeContext:
             ms = QgsMapSettings()
             ms.setDestinationCrs(self.map_crs())
             root = self.project.layerTreeRoot()
-            ms.setLayers([lyr for lyr in root.layerOrder()
-                          if root.findLayer(lyr.id()) is not None and root.findLayer(lyr.id()).isVisible()])
+            ms.setLayers([layer for layer in root.layerOrder()
+                          if root.findLayer(layer.id()) is not None and root.findLayer(layer.id()).isVisible()])
             ms.setExtent(self.get_map_extent())
         if layers is not None:
             ms.setLayers(list(layers))
@@ -115,11 +115,11 @@ class BridgeContext:
         if layer is None:
             matches = self.project.mapLayersByName(ref)
             if not matches:
-                matches = [lyr for lyr in self.project.mapLayers().values() if lyr.name().lower() == ref.lower()]
+                matches = [layer for layer in self.project.mapLayers().values() if layer.name().lower() == ref.lower()]
             if len(matches) > 1:
                 raise CommandError("invalid_params",
                                    f"layer name {ref!r} is ambiguous; use one of the IDs: "
-                                   + ", ".join(lyr.id() for lyr in matches[:10]))
+                                   + ", ".join(layer.id() for layer in matches[:10]))
             layer = matches[0] if matches else None
         if layer is None:
             raise CommandError("not_found", f"no layer with id or name {ref!r} (call list_layers)")

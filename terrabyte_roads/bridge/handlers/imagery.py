@@ -136,8 +136,8 @@ def _output_path(ctx: BridgeContext, output_path: Optional[str], item_id: str, b
         if p.exists():
             raise CommandError("invalid_params", f"output_path already exists: {p} (choose another name)")
         return p
-    digest = hashlib.sha1(("%s|%s" % (item_id, ",".join(f"{v:.6f}" for v in bbox))).encode(),
-                          usedforsecurity=False).hexdigest()[:8]
+    output_key = ("%s|%s" % (item_id, ",".join(f"{v:.6f}" for v in bbox))).encode()
+    digest = hashlib.sha1(output_key, usedforsecurity=False).hexdigest()[:8]
     fname = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', item_id).lstrip('.') or 'item'}_{digest}.tif"
     proj_file = ctx.project.fileName()
     if proj_file:

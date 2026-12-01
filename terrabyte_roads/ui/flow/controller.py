@@ -1,23 +1,4 @@
-"""FlowController: shared state, auth, navigation and services for every flow screen.
-
-Flow modules receive the controller as ``ctx``.  Public surface:
-
-    ctx.iface, ctx.plugin, ctx.settings, ctx.client, ctx.tokens, ctx.bridge_ctx
-    ctx.meta (dict, from /v1/meta; {} until loaded), ctx.account (dict | None, from /v1/me)
-    ctx.go(screen_id, **kw)         navigate (dock screen, dialog, or alias)
-    ctx.panel                       the dock widget (set by the panel)
-    ctx.current_board               id of the screen in the dock
-    ctx.dialogs                     {screen_id: QDialog} of dialogs currently open
-    ctx.tiles_left()                int | None;  ctx.tiles_chip_text()
-    ctx.set_session(token, account) / ctx.sign_out_local()
-    ctx.refresh_account(cb=None)    re-reads /v1/me, emits account_changed
-    ctx.plan_name() / ctx.support_email() / ctx.retention_period()  (None when the service gave none)
-    ctx.open_url(url) -> bool       False when no browser could be opened
-    ctx.bring_qgis_forward()        ask the window system for the front (sign-in finished in the browser)
-    ctx.imagery, ctx.area, ctx.run, ctx.review    flow state objects (None until set)
-    ctx.start_review(result, summary)             implemented by the review module (hook)
-Signals: account_changed, meta_changed, navigated(str screen_id), gate_changed(bool)
-"""
+"""Manage shared state, sign-in, services and navigation for the plugin's dock and dialogs."""
 from __future__ import annotations
 
 import re
@@ -343,8 +324,7 @@ class FlowController(QObject):
         return self.meta.get(key) or "https://terrabyte.ai"
 
     def real_url(self, key: str) -> Optional[str]:
-        """A page URL the service sent for ``key``, or None when it sent none or only a bare home page
-        (no link is better than a wrong one)."""
+        """Return a page URL from service metadata when it names a specific page."""
         v = real_text(self.meta.get(key))
         if not v:
             return None
@@ -476,12 +456,12 @@ class FlowController(QObject):
                 pass
 
     def entry_board(self) -> str:
-        """Where the panel opens: EN-Update while an update is required, else EN-SignedOut or EX-Start."""
+        """Choose the dock's entry screen based on update and sign-in state."""
         if self.update_gate is not None:
             return "EN-Update"
         return "EX-Start" if self.signed_in else "EN-SignedOut"
 
-    RESUME_BOARDS = ("EX-DrawArea", "EX-Setup", "EX-OverBudget", "EX-Running", "EX-Failed", "RV-Recap")
+    RESUME_BOARDS = ("EX-DrawArea", "EX-Setup", "EX-OverBudget", "EX-Running", "EX-Failed", "RV-Recap", "RV-Results")
     RESUME_REVIEW_BOARDS = ("RV-Keep", "RV-Export")
 
     def resumable(self) -> bool:
@@ -501,7 +481,7 @@ class FlowController(QObject):
         self.go(self.entry_board())
 
     def start_review(self, result: Dict[str, Any], summary: Optional[Dict[str, Any]] = None) -> None:
-        """Open RV-Keep on a run result (implemented by ``review.start_review(ctx, result, summary)``)."""
+        """Open the review of an extraction result."""
         from . import review
 
         review.start_review(self, result, summary)
@@ -532,11 +512,11 @@ class FlowController(QObject):
                 log(f"shutdown: {type(e).__name__}: {e}", Qgis.MessageLevel.Warning)
 
     def _shutdown_draw(self) -> None:
-        """A rectangle still on the map from the Draw screen (tool and preview) goes with the plugin."""
+        """Release the extraction workspace's drawing tool and preview."""
         p = self.panel
-        sc = p.screen("EX-DrawArea") if p is not None and "EX-DrawArea" in getattr(p, "_screens", {}) else None
-        if sc is not None and getattr(sc, "tool", None) is not None:
-            sc._release_tool(keep=False)
+        setup = getattr(getattr(p, "workspace", None), "setup", None)
+        if setup is not None:
+            setup.on_hide()
 
     def _shutdown_review(self) -> None:
         rv, self.review = self.review, None

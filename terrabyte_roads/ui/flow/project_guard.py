@@ -1,10 +1,4 @@
-"""Keeps the temporary review layers out of reopened projects, and ends the review when the project goes away.
-
-The plugin never touches the project while it is being saved (no hooks on any save signal): the review group and its
-layers are tagged with a custom property, and a project that carries them when it is READ (or when the plugin loads)
-loses them.  The window's close button asks the "Leave without exporting?" question; Ctrl+Q, New, Open and Close show
-QGIS's own prompt and the review then ends cleanly when the project clears.
-"""
+"""Remove temporary review layers from reopened projects and clear session state when the project changes."""
 from __future__ import annotations
 
 from typing import List
@@ -14,7 +8,7 @@ from qgis.PyQt.QtCore import QObject, QTimer
 
 GROUP_NAME = "TerraByte review"
 PROP = "terrabyte_roads/review"
-REVIEW_BOARDS = ("RV-Keep", "RV-Export")
+REVIEW_BOARDS = ("RV-Keep", "RV-Export", "RV-Results")
 RAN_ONLY = "Only finished tiles are charged."
 CHARGE_POLLS = 4
 
@@ -23,13 +17,13 @@ ON_RASTER_GONE = {
     "EX-NoImagery": "follow", "EX-Start": "follow",
     "EX-DrawArea": "leave", "EX-Setup": "leave", "EX-OverBudget": "leave",
     "EX-Running": "stop", "EX-Failed": "card",
-    "RV-Keep": "keep", "RV-Export": "keep", "RV-Recap": "recap",
+    "RV-Results": "keep", "RV-Keep": "keep", "RV-Export": "keep", "RV-Recap": "recap",
 }
 
 
 def review_layer_ids(project=None) -> List[str]:
     prj = project or QgsProject.instance()
-    return [lyr.id() for lyr in prj.mapLayers().values() if lyr.customProperty(PROP)]
+    return [layer.id() for layer in prj.mapLayers().values() if layer.customProperty(PROP)]
 
 
 def _forget_in_snapping(prj, ids) -> None:
@@ -37,11 +31,11 @@ def _forget_in_snapping(prj, ids) -> None:
     never meets a dangling reference."""
     try:
         cfg = prj.snappingConfig()
-        gone = [lyr for lyr in list(cfg.individualLayerSettings().keys()) if lyr is None or lyr.id() in ids]
+        gone = [layer for layer in list(cfg.individualLayerSettings().keys()) if layer is None or layer.id() in ids]
         if not gone:
             return
-        for lyr in gone:
-            cfg.removeLayers([lyr]) if hasattr(cfg, "removeLayers") else None
+        for layer in gone:
+            cfg.removeLayers([layer]) if hasattr(cfg, "removeLayers") else None
         prj.setSnappingConfig(cfg)
     except Exception:  # nosec B110
         pass
@@ -58,9 +52,9 @@ def remove_stale(project=None) -> int:
     for g in root.findGroups():
         if g.name() == GROUP_NAME or g.customProperty(PROP):
             ids.update(g.findLayerIds())
-    for lyr in prj.mapLayers().values():
-        if lyr.providerType() == "memory" and lyr.name().endswith("(review)") and lyr.customProperty(PROP) is None:
-            ids.add(lyr.id())
+    for layer in prj.mapLayers().values():
+        if layer.providerType() == "memory" and layer.name().endswith("(review)") and layer.customProperty(PROP) is None:
+            ids.add(layer.id())
     ids = sorted(ids)
     if ids:
         _forget_in_snapping(prj, set(ids))

@@ -1,30 +1,4 @@
-"""Map tool for the review: hover highlights a whole line, click selects it, Delete / Backspace delete it,
-Ctrl+Z / Cmd+Z undo, Esc deselects, a click on empty map clears the selection, a drag pans.
-
-Keys are claimed with one event filter that exists only while this tool is the canvas tool.  It is installed on the
-canvas, on the Road Extractor panel and on the widget that has the keyboard focus when that is the map or in the panel,
-never on the application: an application-wide Python filter is handed every event of every object, and can crash
-inside the sip conversion of an object that is being created or destroyed.  A key event Qt sends to a child of the
-canvas or of the panel that the child does not use (a button does not use Delete) goes on to the parent, so the
-filter on the canvas and on the panel sees it whatever widget in them has the focus.  The filter takes
-ShortcutOverride (so QGIS-wide shortcuts on those keys, such as its own undo or "Delete selected", never fire) and the
-key press itself, for a key aimed at the map canvas or at the Road Extractor panel (a text box keeps its own
-Backspace).  Nothing is passed on to QGIS, so it can't say "No vector layer selected".
-
-Qt 6 can eat a key press before any widget sees it.  On every key press Qt first asks its shortcut map; once that
-map is in the middle of a key sequence ("partial match"), the next press that completes nothing is swallowed whole:
-no ShortcutOverride, no KeyPress, only the key release reaches the widget.  Qt 6 starts such a sequence on a key event
-that has no key code (key 0): an empty key sequence is the start of every shortcut.  Windows sends one, the
-unassigned virtual key 0xE8, whenever an input tool brings a window to the front or masks the Alt key (such as
-AutoHotkey's menu mask key).  Qt 5 drops that event first.  Two rules make the keys deterministic on both:
-
-* the ShortcutOverride of a key event with no key code and no text is taken while the review has the keys, so it never
-  starts a sequence that would swallow the next key;
-* a release of Delete, Backspace or Ctrl+Z whose press never reached the review (the map was already in a sequence, or
-  anything else ate it) does what the press would have done, unless the widget with the focus uses those keys itself
-  (a text box: it had the press).  A press the review did see is never acted on twice.  Not Esc: its press may have
-  closed a dialog or a menu before the release reached the map.
-"""
+"""Handle map selection, hover, panning and review keyboard shortcuts."""
 from __future__ import annotations
 
 import sys

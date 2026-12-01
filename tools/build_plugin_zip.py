@@ -19,8 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "terrabyte_roads"
-EXCLUDE_DIRS = {"__pycache__", ".pytest_cache"}
 DIGEST_PREFIX = "sha256:"
+EXCLUDE_DIRS = {"__pycache__", ".pytest_cache"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".ckpt", ".pt", ".pth", ".onnx", ".zip", ".gpkg-journal"}
 
 

@@ -99,6 +99,7 @@ def replace_with_retry(src: Any, dst: Any, attempts: int = 10, delay: float = 0.
             time.sleep(delay * (1 + i / 2))
 
 
+
 def proxy_url_from_settings(s: Mapping[str, Any]) -> Optional[str]:
     """Build the HTTP proxy URL (host, port and any user name and password) from QGIS ``proxy/*`` settings, or None.
 
@@ -297,6 +298,7 @@ def download_file(url: str, dest: Path, *, sha256: Optional[str] = None, size: O
         tick(0.0, f"{label}: checksum mismatch, downloading again")
     replace_with_retry(part, dest)
     return dest
+
 
 
 class DirLock:

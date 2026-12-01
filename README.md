@@ -20,12 +20,12 @@ have in QGIS and adds them to the map as lines you can review and export.
 
 ## Use
 
-1. Open the Road Extractor panel from the toolbar and sign in with your TerraByte account.
-2. Pick a raster.
-3. Draw a rectangle over the area you want.
-4. Run the model. Each run uses tiles from your monthly allowance; the run check shows the tiles before you start.
-5. Keep the line types you want and delete the lines you do not.
-6. Export a GeoPackage, GeoJSON or Shapefile layer. Each line has the fields `class`, `class_id` and `length_m`.
+1. Open Road Extractor from the QGIS toolbar and sign in with your TerraByte account.
+2. Select a raster and choose the extraction resolution.
+3. Draw a rectangle on the map or select **Use whole image**. The panel shows the tile count before you start.
+4. Select **Extract lines**. When the run finishes, review the results in the same panel. Choose the line types to keep and delete individual lines as needed.
+5. To join lines across tile boundaries, compare **Original** and **Stitched**, choose a gap distance, and select **Stitch**. You can also apply the previewed joins in the export dialog.
+6. Export to GeoPackage, GeoJSON, or Shapefile. The dialog shows the line count and total length for the selected stitching option. Each feature includes `class`, `class_id`, and `length_m`.
 
 The cloud service address can be overridden with the `TERRABYTE_ROADS_CLOUD_URL` environment variable or the
 `terrabyte_roads/cloud/base_url` plugin setting.

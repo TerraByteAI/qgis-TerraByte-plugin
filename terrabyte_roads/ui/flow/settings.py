@@ -1,5 +1,4 @@
-"""Settings dialog: ST-Account, ST-Billing (+ the sign-out confirm).
-One shared dialog shell (960 x 680, 56 px header, 220 px sidebar)."""
+"""Show account and billing settings and confirm sign-out."""
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional

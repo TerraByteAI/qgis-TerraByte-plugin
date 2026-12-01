@@ -11,8 +11,9 @@ arguments and rule selection as the repository's scanner (qgis/QGIS-Plugins-Webs
 and installs ``bandit~=1.9``, ``detect-secrets~=1.5``, ``flake8~=7.3`` and ``flake8-json~=24.4``; the exact versions
 below are the ones those ranges resolved to when this check was written.
 
-This check fails closed: a tool that crashes, prints nothing or prints something that is not JSON is a failure.
-Exit status 1 on any Bandit or detect-secrets finding or tool failure; flake8 findings are informational (as on the repository) and only counted.
+Unlike the repository's scanner, this check fails closed: a tool that crashes, prints nothing or prints something that
+is not JSON is a failure.  Exit status 1 on any Bandit or detect-secrets finding or tool failure; flake8 findings are
+informational (as on the repository) and only counted.
 """
 from __future__ import annotations
 
@@ -53,11 +54,11 @@ def tool(env: Path, name: str) -> str:
 
 def ensure_env(env: Path, python: str, fresh: bool) -> None:
     marker = env / "store-scan-tools.txt"
-    if fresh and env.exists():
-        shutil.rmtree(env)
-    if marker.is_file() and marker.read_text(encoding="utf-8").split() == list(TOOLS):
+    if not fresh and marker.is_file() and marker.read_text(encoding="utf-8").split() == list(TOOLS):
         return
-    if env.exists():
+    if env.is_dir() and any(env.iterdir()):
+        if not (marker.is_file() and (env / "pyvenv.cfg").is_file()):
+            raise ValueError(f"Choose an empty directory or an existing store-scan environment: {env}")
         shutil.rmtree(env)
     print(f"creating {env} with {python}")
     subprocess.run([python, "-m", "venv", str(env)], check=True)
@@ -70,7 +71,10 @@ def run(cmd, cwd=None):
     return subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
 
 
-def as_json(label: str, res, failures: list):
+def as_json(label: str, res, failures: list, allowed_exit_codes=(0,)):
+    if res.returncode not in allowed_exit_codes:
+        failures.append(f"{label}: exit {res.returncode}: {res.stderr.strip()[:300]}")
+        return None
     if not res.stdout.strip():
         failures.append(f"{label}: no output (exit {res.returncode}): {res.stderr.strip()[:300]}")
         return None
@@ -92,7 +96,7 @@ def check_bandit(env: Path, top: Path, failures: list) -> dict:
     found = {}
     for label, extra in (("bandit -t <enabled rules>", ["-t", BANDIT_ENABLED]), ("bandit -ll", ["-ll"])):
         res = run([tool(env, "bandit"), "-r", str(top), "-f", "json", "--quiet", *extra])
-        report = as_json(label, res, failures)
+        report = as_json(label, res, failures, (0, 1))
         if report is None:
             continue
         for err in report.get("errors", []):
@@ -113,7 +117,8 @@ def check_secrets(env: Path, top: Path, failures: list) -> int:
     disable = [a for p in SECRETS_DISABLED for a in ("--disable-plugin", p)]
     baselines = sorted(p for p in top.rglob(".secrets.baseline"))
     if baselines:
-        print(f"detect-secrets: {baselines[0].relative_to(top)} is in the zip; scanned here without it")
+        print(f"detect-secrets: {baselines[0].relative_to(top)} is in the zip; with --baseline the repository's "
+              "command prints nothing (every result passes), so it is scanned here without the baseline")
     res = run(base + disable + ["."], cwd=top)
     report = as_json("detect-secrets", res, failures)
     if report is None:
@@ -137,7 +142,7 @@ def check_flake8(env: Path, top: Path, failures: list) -> int:
     if cfg:
         cmd += ["--config", str(cfg)]
     res = run(cmd + ["--select", FLAKE8_ENABLED] + files)
-    report = as_json("flake8", res, failures)
+    report = as_json("flake8", res, failures, (0, 1))
     if report is None:
         return 0
     codes = collections.Counter(i.get("code") for issues in report.values() for i in issues)

@@ -1,5 +1,4 @@
-"""The Road Extractor dock panel: header (logo, title, gear, close) + a stack of screens, and the click guard that keeps
-a click meant for one screen from landing on the next."""
+"""Road Extractor dock, its screen stack and input handling."""
 from __future__ import annotations
 
 import time
@@ -14,11 +13,11 @@ from qgis.PyQt.QtWidgets import (QAbstractButton, QAbstractItemView, QAbstractSl
 
 from ...core import paths
 from .. import icons, theme
-from ..widgets import DIALOG_HOOKS, Screen, button, hbox, label, track, vbox
+from ..widgets import DIALOG_HOOKS, SCROLLBAR_QSS, FitScrollArea, Screen, button, hbox, label, track, vbox
 from . import registry
 from .brand import logo_pixmap
 
-HOLD_MS = {"EX-Setup": 600, "EX-Running": 600, "EX-Failed": 600, "EN-BeforeStart": 600, "RV-Keep": 600}
+HOLD_MS = {"EX-Setup": 600, "EX-Running": 600, "EX-Failed": 600, "EN-BeforeStart": 600, "RV-Keep": 600, "RV-Results": 600}
 GUARD_SPAN_S = 30.0
 OFFSET_DECAY_MS_PER_S = 1.0
 TRUST_MIN_MS = 150.0
@@ -41,36 +40,7 @@ def _takes_input(w: QWidget) -> bool:
 
 
 class ClickGuard(QObject):
-    """The click guard for every panel screen and every flow dialog.
-
-    It is an event filter on the plugin's own widgets only, never on the QApplication.  A Python filter on the
-    application makes sip build a Python object for the receiver of every event in QGIS (timers of objects that are
-    not the plugin's included) before a line of ``eventFilter`` runs; on macOS that conversion can crash QGIS shortly
-    after start.  The guard sits on the panel, each screen, each flow dialog and the TerraByte menu (the roots: their
-    Show and ActionAdded events) and on every widget in them that takes input (buttons, boxes, lists: their presses,
-    releases and keys).  ``watch`` adds a root and what is in it now; a screen or dialog is watched again whenever it is
-    stamped, so widgets made later are covered too.  ``dispose`` takes it off every widget.
-
-    Input events carry the window system's time (``QInputEvent.timestamp()``, milliseconds), which is not
-    ``time.monotonic()``.  An event is never delivered before it was made, so every input event the guard gets gives a
-    lower bound of (event clock - monotonic clock); the largest one seen (sinking by at most OFFSET_DECAY_MS_PER_S)
-    places the moment a screen or dialog appeared on the event clock (``stamp``).  Then, for a mouse press, double-click
-    or release and for Space / Enter / Return / Select on a widget of that screen or dialog:
-
-    * an event made before it appeared (by at most QUEUE_MAX_MS) is dropped, however late a busy GUI thread delivers it
-      (a press accepted on the old screen whose release lands on the new one, a click queued while the panel was busy);
-    * a double-click whose second press lands on it is dropped when that press came within the double-click interval
-      of it appearing (the first press belonged to the screen before: a double-click on Next never presses "Extract",
-      while its first click still goes to the run check);
-    * an auto-repeated activation key is dropped (a key held down since the screen before);
-    * on the screens in HOLD_MS everything is dropped for that long after they appeared.
-
-    The double-click, auto-repeat and HOLD_MS rules are also applied by delivery time (monotonic), which needs no event
-    clock.  ``QAbstractButton.click()`` and accessibility actions carry no event, and an event without a time is not
-    judged.  The event-time rules apply only once the event clock has been seen to run in step with the monotonic one
-    (a synthetic event carrying a plain counter is not trusted), only to events that are at most QUEUE_MAX_MS older
-    than the screen (an event from another clock is not judged), and every rule only for GUARD_SPAN_S after a screen
-    appeared, so a wrong clock can never lock the panel."""
+    """Keep clicks and keystrokes intended for one screen or dialog from acting on another."""
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -337,6 +307,48 @@ class _Header(QWidget):
         self.gear.setVisible(show)
 
 
+SETUP_BOARDS = ("EX-NoImagery", "EX-Start", "EX-DrawArea", "EX-Setup", "EX-OverBudget")
+WORKSPACE_BOARDS = (*SETUP_BOARDS, "EX-Running", "EX-Failed", "RV-Keep", "RV-Results")
+
+
+class ExtractionWorkspace(QWidget):
+    """Keep the run context visible as the dock's available actions change."""
+
+    def __init__(self, ctx):
+        super().__init__()
+        from .extract import LockedSource
+
+        self.setObjectName("extractionWorkspace")
+        layout = vbox(self, spacing=0)
+        self.context = LockedSource(ctx)
+        self.context.setContentsMargins(14, 12, 14, 0)
+        layout.addWidget(self.context)
+        self.actions = QStackedWidget()
+        layout.addWidget(self.actions, 1)
+        self.setup = None
+        self.setup_scroll = FitScrollArea(self)
+        self.setup_scroll.setStyleSheet(SCROLLBAR_QSS)
+
+    def add_screen(self, board, screen):
+        if board in SETUP_BOARDS:
+            self.setup = screen
+            self.setup_scroll.setWidget(screen)
+            self.actions.addWidget(self.setup_scroll)
+        else:
+            self.actions.addWidget(screen)
+
+    def activate(self, ctx, board, screen):
+        show_context = board not in SETUP_BOARDS and ctx.imagery is not None
+        self.context.setVisible(show_context)
+        if show_context:
+            self.context.refresh()
+        self.actions.setCurrentWidget(self.setup_scroll if board in SETUP_BOARDS else screen)
+
+    def current_screen(self):
+        child = self.actions.currentWidget()
+        return self.setup if child is self.setup_scroll else child
+
+
 class RoadExtractorPanel(QDockWidget):
     closed_by_user = pyqtSignal()
 
@@ -362,6 +374,7 @@ class RoadExtractorPanel(QDockWidget):
         rule.setProperty("hairline", True)
         lay.addWidget(rule)
         self.stack = QStackedWidget()
+        self.workspace = ExtractionWorkspace(ctx)
         lay.addWidget(self.stack, 1)
         self._screens: Dict[str, Screen] = {}
         ctx.account_changed.connect(self._refresh_header)
@@ -425,9 +438,20 @@ class RoadExtractorPanel(QDockWidget):
         factory = registry.SCREENS.get(board)
         if factory is None:
             return None
-        s = factory(self.ctx)
-        self._screens[board] = s
-        self.stack.addWidget(s)
+        if board in SETUP_BOARDS:
+            from .workspace_setup import WorkspaceSetup
+
+            s = WorkspaceSetup(self.ctx)
+            self._screens.update(dict.fromkeys(SETUP_BOARDS, s))
+        else:
+            s = factory(self.ctx)
+            self._screens[board] = s
+        if board in WORKSPACE_BOARDS:
+            if self.stack.indexOf(self.workspace) < 0:
+                self.stack.addWidget(self.workspace)
+            self.workspace.add_screen(board, s)
+        else:
+            self.stack.addWidget(s)
         from ...plugin import no_menu_roles
 
         no_menu_roles(s)
@@ -435,14 +459,17 @@ class RoadExtractorPanel(QDockWidget):
         return s
 
     def show_board(self, board: str, **kw) -> Optional[Screen]:
-        prev = self._screens.get(self.ctx.current_board)
+        cur = self.current_screen()
         s = self.screen(board)
         if s is None:
             return None
-        cur = self.stack.currentWidget()
         if cur is not None and cur is not s and isinstance(cur, Screen):
             cur.on_hide()
-        self.stack.setCurrentWidget(s)
+        if board in WORKSPACE_BOARDS:
+            self.workspace.activate(self.ctx, board, s)
+            self.stack.setCurrentWidget(self.workspace)
+        else:
+            self.stack.setCurrentWidget(s)
         self._refresh_header()
         s.on_show(**kw)
         if not self.isVisible():
@@ -455,11 +482,12 @@ class RoadExtractorPanel(QDockWidget):
 
     def current_screen(self) -> Optional[Screen]:
         w = self.stack.currentWidget()
+        if w is self.workspace:
+            return self.workspace.current_screen()
         return w if isinstance(w, Screen) else None
 
     def close_panel(self) -> None:
-        """The header's close button.  The current screen's ``before_close`` may cancel it (review screens ask RV-Exit
-        when lines exist)."""
+        """Close the dock when the current screen permits it."""
         hook = getattr(self.current_screen(), "before_close", None)
         if callable(hook) and hook() is False:
             return

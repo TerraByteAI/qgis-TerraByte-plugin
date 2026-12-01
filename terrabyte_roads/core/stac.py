@@ -1,13 +1,4 @@
-"""Minimal STAC client for the Microsoft Planetary Computer (stdlib only, no QGIS).
-
-* ``search`` / ``get_item`` talk to the STAC API (anonymous, read-only).
-* ``sign_href`` appends a short-lived SAS token fetched from the PC token endpoint
-  (cached per collection, refreshed ~5 min before expiry). Each user's QGIS fetches
-  its own token; tokens must never be shared, logged or returned to clients.
-
-Security rule: a signed URL or token never appears in return values, exceptions or
-logs produced here. ``redact`` strips query strings from any text.
-"""
+"""Search Microsoft Planetary Computer STAC and use short-lived SAS tokens to access assets."""
 from __future__ import annotations
 
 import json
@@ -78,7 +69,7 @@ def _retry_delay(retry_after: Optional[str], attempt: int) -> float:
 
 def _request_json(url: str, body: Optional[dict] = None, timeout: float = TIMEOUT_S) -> Any:
     if urllib.parse.urlsplit(url).scheme != "https":
-        raise StacError(f"not an https URL: {redact(url)}")
+        raise StacError("STAC requests require an HTTPS URL")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"User-Agent": user_agent(), "Accept": "application/json"}
     if data is not None:
@@ -89,7 +80,7 @@ def _request_json(url: str, body: Optional[dict] = None, timeout: float = TIMEOU
     raw = b""
     for attempt in range(RETRY_ATTEMPTS):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 # https only, checked above
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
                 raw = resp.read()
             break
         except urllib.error.HTTPError as e:
@@ -202,7 +193,7 @@ def search(bbox: Sequence[float], start_date: Optional[str] = None, end_date: Op
 
 
 def get_item(collection: str, item_id: str) -> Dict[str, Any]:
-    """Raw STAC item (asset hrefs unsigned). Internal use; do not return to clients."""
+    """Fetch a STAC item with unsigned asset URLs."""
     check_collection(collection)
     if not isinstance(item_id, str) or not _ITEM_RE.match(item_id):
         raise ValueError(f"invalid item id {item_id!r}")

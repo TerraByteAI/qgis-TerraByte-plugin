@@ -1,34 +1,4 @@
-"""Asks the plugin's question before QGIS or the project is left while lines or a run would be lost.
-
-The guard is held while a review holds unexported lines (``hold("review")``, from ``review.start_review`` until
-``review.teardown``), while a run is in flight or its end is not handed over yet (``hold("run")``, ``run_at_stake``),
-and while the run's card holds lines of charged tiles (``hold("card")``, ``card_at_stake``).  Every way of leaving
-then asks the matching question first: "Leave without exporting?" (RV-Exit), "Stop extracting?"
-(``extract.ask_leave_run``) or "Keep what finished?" (``extract.ask_leave_card``).  When the user chooses to leave,
-QGIS's own action runs again, with its own questions.
-
-QGIS offers one official hook, ``QgsApplicationExitBlockerInterface``: every quit asks it, but only after QGIS's own
-questions (unsaved edits, scratch layers, "save the project?"), and the Project menu has no hook at all.  So, while
-the guard is held:
-
-* QGIS's Exit, New, Open and Close project actions (``iface.actionExit()`` and the others; Close is
-  ``mActionCloseProject``, found by object name) are made checkable.  Qt emits an action's ``toggled`` before its
-  ``triggered``; the ``toggled`` slot blocks the action's signals for that one activation, so QGIS's slot does not
-  run and the question opens instead.  Leaving gives the actions back as they were and triggers the action again.
-* The main window's Close event (its close button; macOS's Dock Quit and log-out close the windows) is caught by a
-  filter on the main window, and the window is closed again once the user chooses to leave.
-* Project > Open Recent and New from Template (``mRecentProjectsMenu``, ``mProjectFromTemplateMenu``): QGIS rebuilds
-  their items, so only the menu's signals are blocked; Qt still reports the item to the parent menu (Project), and
-  the menu's ``triggered(QAction*)`` is sent for it once the user chooses to leave.
-* A project file dropped on the window or the Layers panel: a ``QgsCustomDropHandler`` claims .qgs / .qgz files, and
-  drops them on QGIS's window again once the user chooses to leave.
-* The exit blocker stays registered as the floor for any other path to ``fileExit``; it returns True at once when
-  nothing is at stake and never raises.
-
-Nothing here is an event filter on the QApplication, and nothing but the exit blocker is installed before the guard
-is held.  Not covered: Project > Revert, Project > Open From (a GeoPackage or PostgreSQL project), and a project opened
-from the Browser panel or the operating system ("Open with"); QGIS's own scratch-layer question still asks there.
-"""
+"""Ask for confirmation before leaving a project or closing QGIS when extraction or review work is at stake."""
 from __future__ import annotations
 
 import functools
@@ -435,7 +405,7 @@ class LeaveGuard(QObject):
         if not (_alive(menu) and _alive(action)):
             return
         try:
-            def held():
+            def held() -> bool:
                 return any(m[0] is menu for m in self._menus)
 
             armed_before, blocked = held(), menu.signalsBlocked()

@@ -350,8 +350,7 @@ class TerraByteRoadsPlugin(QObject):
             self.dock.setVisible(False)
 
     def open_panel(self, board: str = "") -> None:
-        """Show the panel on its entry screen (EN-SignedOut when signed out, EX-Start when signed in), or on the
-        screen whose key is given."""
+        """Show the dock on the requested screen, the current work or the entry screen."""
         if self.flow is None or self.dock is None:
             return
         self.flow.ensure_account()

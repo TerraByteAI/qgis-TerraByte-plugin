@@ -34,7 +34,7 @@ def _versions(meta: Optional[Dict[str, Any]]) -> List[str]:
 
 
 def new_terms_mode(meta: Optional[Dict[str, Any]]) -> bool:
-    """The service lists this build's notice version: the notice is chosen per account and run creates record it."""
+    """Return whether the service recognizes this build's terms notice version."""
     return NOTICE_TERMS_VERSION in _versions(meta)
 
 
