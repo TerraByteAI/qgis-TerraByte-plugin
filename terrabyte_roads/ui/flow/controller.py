@@ -388,6 +388,13 @@ class FlowController(QObject):
         """Show a screen by id, resolving aliases first.  Dock screens replace the panel page; dialogs open over it.
         Signed out, only the sign-in screens can be shown; while an update is required, only EN-Update."""
         registry.load_lanes()
+        if board.startswith("EX-") and self.review is not None and self.review.edit_mode:
+            from . import review
+
+            if self.review.has_unsaved_edits():
+                review.ask_edit_exit(self, lambda: self.go(board, **kw))
+                return None
+            review.teardown(self)
         if board in registry.ALIASES:
             board = registry.ALIASES[board](self, **kw) or board
         if not self.signed_in and board not in ("EN-SignedOut", "EN-SignInWait", "EN-Update"):

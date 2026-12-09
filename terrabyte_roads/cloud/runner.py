@@ -5,6 +5,7 @@ It runs on the main thread, except ``TileReader``: the tiles are read and PNG-en
 only GDAL (its own dataset handle per tile), numpy and zlib, touches no Qt or QGIS object, stops between pieces of a
 tile when told, and hands finished tiles to the main thread through a queue drained by a main-thread timer.
 
+For online imagery the area is first saved to a local file (``webimagery.Snapshot``) and the run reads that file.
 Every tile is uploaded, then the run is started.  The lines of each ``tile_done`` event are kept as they arrive; at
 the run's end its result is fetched, the service is asked to delete its copy where it supports that
 (``acknowledge_result``), and when the result cannot be had the review is built from the lines kept
@@ -16,13 +17,15 @@ Signals
     tile_done(row, col, lines)     a tile finished (lines in run pixel coordinates)
     phase(str)                     'uploading' | 'extracting'   (a ``joining`` state is treated as extracting)
     finished(state)                'done' | 'stopped' | 'failed' | 'nothing_found'
-    problem(kind, ApiError|None)   'over_budget' | 'consent_required' | 'busy' | 'network' | 'deleted' (410
-                                   run_data_deleted) | 'other'
+    problem(kind, ApiError|None)   'imagery_fetch' | 'over_budget' | 'consent_required' | 'busy' | 'network' |
+                                   'deleted' (410 run_data_deleted) | 'other'
 """
 from __future__ import annotations
 
 import queue
 import time
+from dataclasses import replace
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
@@ -295,6 +298,14 @@ class RunController(QObject):
         self.checking = False
         self.checked = 0
         self.check_total = 0
+        self.fetching = False
+        self.fetch_progress = 0
+        self._snapshot = None
+        self._snapshot_path = None
+        self._file_released = False
+        self._fetch_timer = QTimer(self)
+        self._fetch_timer.setInterval(UPLOAD_REFRESH_MS)
+        self._fetch_timer.timeout.connect(self._fetch_changed)
         self._check_todo: List[Tuple[int, int]] = []
         self._check_keep: List[Tuple[int, int]] = []
         self._reader: Optional[TileReader] = None
@@ -358,6 +369,8 @@ class RunController(QObject):
     def estimated_left_s(self) -> Optional[float]:
         """The service's ETA, else the tiles still to run at the rate seen so far in this run (or the plugin's
         average seconds per tile before the first tile is done); None once nothing is left to run."""
+        if self.fetching:
+            return None
         if self.eta_s is not None and self.running:
             return float(self.eta_s)
         todo = self.tiles_total - self.tiles_done
@@ -372,6 +385,8 @@ class RunController(QObject):
     def with_upload_left(self, left: Optional[float]) -> Optional[float]:
         """The time left (``left``, the run screen's estimate) with the upload still to do: added to it (the run starts
         after the upload), or with streaming the larger of the two (the run extracts while it uploads)."""
+        if self.fetching:
+            return None
         if self.streaming and self.uploading:
             up = self.upload_left_s()
             return up if left is None else max(left, up)
@@ -450,8 +465,15 @@ class RunController(QObject):
     gate = None
 
     def _allowed(self, leave: bool = True) -> bool:
+        if getattr(self, "_dead", False) or getattr(self, "_file_released", False):
+            return False
         g = RunController.gate
-        return True if g is None else bool(g(self, leave))
+        allowed = True if g is None else bool(g(self, leave))
+        if allowed and getattr(self, "_snapshot_path", None):
+            self.imagery = replace(self.imagery, source=self._snapshot_path)
+        if not allowed and getattr(self, "_snapshot", None) is not None:
+            self._cancel_snapshot()
+        return allowed
 
     def begin(self) -> None:
         if not self._allowed():
@@ -465,11 +487,120 @@ class RunController(QObject):
         self.upload_broken = None
         self._set_going()
         self.state = "uploading"
+        self.problem_kind, self.problem_error = "", None
+        self._stop_requested = False
+        if self.imagery.is_web and not self._snapshot_path:
+            self._fetch_imagery()
+            return
+        self._begin_file()
+
+    def _begin_file(self) -> None:
         if getattr(self.area, "upper_bound", False):
             self._start_check()
             return
         self.changed.emit()
         self._create()
+
+    def _fetch_imagery(self) -> None:
+        from qgis.core import QgsProject
+
+        from . import webimagery
+
+        self._cancel_snapshot()
+        self.fetching, self.fetch_progress = True, 0
+        self.changed.emit()
+        layer = QgsProject.instance().mapLayer(self.imagery.layer_id)
+        if layer is None:
+            self._fetch_failed()
+            return
+        a = self.area
+        px = a.pixel_size * a.image_m / a.gsd_m
+        level = replace(self.imagery, pixel_size=px, gsd_m=a.image_m,
+                        gsd_y_m=(a.gsd_y_m or a.gsd_m) * a.image_m / a.gsd_m,
+                        geotransform=(0, px, 0, 0, 0, -px), gsd_in_file=True, scale=1.0)
+        try:
+            plan = webimagery.snapshot_plan(level, a)
+            if plan.too_large:
+                self._fetch_failed()
+                return
+            snapshot = webimagery.Snapshot(layer, plan, lambda path: self._fetch_done(snapshot, path),
+                                          lambda _message: self._fetch_failed(snapshot))
+            self._snapshot = snapshot
+            self._fetch_timer.start()
+            snapshot.start()
+        except Exception:
+            self._fetch_failed()
+
+    def _fetch_changed(self) -> None:
+        if self.fetching and self._snapshot is not None:
+            from qgis.core import QgsProject
+
+            if QgsProject.instance().mapLayer(self.imagery.layer_id) is None:
+                self.stop()
+                self.release_file()
+                return
+            self.fetch_progress = max(0, min(100, int(self._snapshot.progress)))
+            self.changed.emit()
+
+    def _fetch_done(self, snapshot, path: str) -> None:
+        if snapshot is not self._snapshot or self._dead or self._file_released or self._stop_requested:
+            self._remove_snapshot(path)
+            return
+        if not self._allowed():
+            self._remove_snapshot(path)
+            return
+        self._snapshot = None
+        self._fetch_timer.stop()
+        self.fetching, self.fetch_progress = False, 100
+        self._snapshot_path = str(path)
+        self.imagery = replace(self.imagery, source=str(path))
+        self.area.upper_bound = True
+        self.area.image_from = "file"
+        self._begin_file()
+
+    def _fetch_failed(self, snapshot=None) -> None:
+        if snapshot is not None and snapshot is not self._snapshot:
+            return
+        if self._dead or self._file_released or self._stop_requested:
+            return
+        self.fetch_local_failure = getattr(snapshot, "local_failure", "") if snapshot is not None else ""
+        self._cancel_snapshot()
+        self.tiles_used = 0
+        self.state = "idle"
+        self._t_end = time.time()
+        self.problem_kind, self.problem_error = "imagery_fetch", None
+        self.changed.emit()
+        self.problem.emit("imagery_fetch", None)
+
+    def _cancel_snapshot(self) -> None:
+        snapshot, self._snapshot = self._snapshot, None
+        self._fetch_timer.stop()
+        self.fetching = False
+        if snapshot is not None:
+            snapshot.cancel()
+
+    @staticmethod
+    def _remove_snapshot(path) -> None:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _release_snapshot(self) -> None:
+        path, self._snapshot_path = self._snapshot_path, None
+        if path is None:
+            return
+        readers = list(self._stopped_readers)
+        if not readers:
+            self._remove_snapshot(path)
+            return
+        import threading
+
+        def remove_when_closed():
+            for reader in readers:
+                reader.join()
+            RunController._remove_snapshot(path)
+        threading.Thread(target=remove_when_closed, name="RoadExtractor-snapshot-cleanup", daemon=True).start()
 
     def _create(self) -> None:
         body = {"imagery": {"gsd_m": self.area.gsd_m},
@@ -561,9 +692,13 @@ class RunController(QObject):
 
     def release_file(self) -> None:
         """The raster left the project: nothing reads it after this returns (a stopped reader is waited for while it
-        finishes its piece, at most READER_JOIN_S)."""
+        finishes its piece, at most READER_JOIN_S).  An online imagery snapshot is deleted once those readers have
+        closed; the run cannot retry after its file is released."""
+        self._file_released = True
+        self._cancel_snapshot()
         self._stop_reader()
         self._join_readers()
+        self._release_snapshot()
 
     def _join_readers(self) -> None:
         """Wait for the stopped readers to leave their last piece (and close their file), at most READER_JOIN_S in all:
@@ -603,6 +738,8 @@ class RunController(QObject):
                 return
             if kind == "end":
                 self._reader = None
+                if self._snapshot_path:
+                    self._stopped_readers.append(rd)
                 self.read_s += rd.read_s
                 self.tiles_read += rd.read_n
                 if self._drain_timer is not None:
@@ -1183,6 +1320,11 @@ class RunController(QObject):
         if self._stop_requested:
             return self.upload_broken is not None
         self._stop_requested = True
+        if self.fetching:
+            self._cancel_snapshot()
+            self.tiles_used = 0
+            QTimer.singleShot(0, lambda: None if self._dead else self._ended("stopped"))
+            return True
         if self.checking:
             self._stop_reader()
             import weakref
@@ -1207,6 +1349,7 @@ class RunController(QObject):
         wait at most this long for the stop request, the one sent now or one sent earlier."""
         if self.state in END_STATES:
             return None
+        self._cancel_snapshot()
         call = None
         if self._stop_requested:
             call = self._stop_call
@@ -1361,7 +1504,7 @@ class RunController(QObject):
         self._end_waiters = []
         self.charge_pending = False
         try:
-            self._stop_reader(wait=True)
+            self.release_file()
         except RuntimeError:
             pass
         for sig in (self.changed, self.tile_done, self.phase, self.finished, self.problem):

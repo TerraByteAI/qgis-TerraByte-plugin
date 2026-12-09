@@ -114,6 +114,10 @@ class TerraByteRoadsPlugin(QObject):
         from .core import paths
 
         paths.remove_old_models()
+        from threading import Thread
+        from .cloud.webimagery import cleanup_snapshots
+
+        _safe_stale(lambda: Thread(target=cleanup_snapshots, daemon=True).start())
         self.settings = self.settings or PluginSettings()
         self.ctx = BridgeContext(self.iface, self.tasks, self.settings, plugin=self)
 
@@ -346,6 +350,9 @@ class TerraByteRoadsPlugin(QObject):
             return
         if checked:
             self.open_panel()
+        elif getattr(getattr(self.flow, "review", None), "edit_mode", False):
+            self.dock.close_panel()
+            self._on_dock_visibility(self.dock.isVisible())
         else:
             self.dock.setVisible(False)
 

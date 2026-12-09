@@ -12,10 +12,12 @@ temp file there (``check_folder``), not by parsing what GDAL says.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
@@ -27,6 +29,7 @@ FORMATS = {"GeoPackage": ("GPKG", ".gpkg"), "GeoJSON": ("GeoJSON", ".geojson"),
 MIN_LINE_M = 0.05
 GEOJSON_EPSG = 4326
 FIELDS = (("class", ogr.OFTString), ("class_id", ogr.OFTInteger), ("length_m", ogr.OFTReal))
+RUN_METADATA = "TRB_RUN"
 
 MISSING, NOT_WRITABLE, IN_USE, DISK_FULL, TOO_LONG, UNKNOWN = (
     "missing", "not_writable", "in_use", "disk_full", "too_long", "unknown")
@@ -275,11 +278,79 @@ def style_file(path: "str | Path") -> Optional[Path]:
     return None if p.suffix.lower() == ".gpkg" else p.with_suffix(".qml")
 
 
+def run_record_file(path: "str | Path") -> Optional[Path]:
+    """Where an export's run record is kept: None for a GeoPackage (the record is layer metadata), else a ``.trb.json``
+    file beside the export."""
+    p = Path(path)
+    return None if p.suffix.lower() == ".gpkg" else p.with_suffix(".trb.json")
+
+
+def read_run_record(path: "str | Path", layer_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The run record stored with an export; None for older exports and unreadable metadata."""
+    sidecar = run_record_file(path)
+    ds = layer = None
+    try:
+        if sidecar is not None:
+            raw = sidecar.read_text(encoding="utf-8")
+        else:
+            ds = ogr.Open(str(path))
+            if ds is None:
+                return None
+            layer = ds.GetLayerByName(layer_name) if layer_name else ds.GetLayer(0)
+            raw = layer.GetMetadataItem(RUN_METADATA) if layer is not None else None
+        record = json.loads(raw) if raw else None
+        return record if isinstance(record, dict) else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    finally:
+        layer = None
+        ds = None
+
+
+def write_run_record(path: "str | Path", run_record: Optional[Dict[str, Any]],
+                     layer_name: Optional[str] = None) -> None:
+    """Update the run record after a save through the layer's provider; nothing is written when there is no record (an
+    export made before run records)."""
+    if run_record is None:
+        return
+    raw = json.dumps(run_record, ensure_ascii=False)
+    sidecar = run_record_file(path)
+    if sidecar is not None:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=sidecar.parent,
+                                             prefix=".trb-", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(sidecar)
+        finally:
+            if temporary is not None:
+                _remove_quietly(temporary)
+        return
+    ds = layer = None
+    try:
+        ds = ogr.Open(str(path), 1)
+        if ds is None:
+            raise RuntimeError(f"cannot open {path} to save the run record")
+        layer = ds.GetLayerByName(layer_name) if layer_name else ds.GetLayer(0)
+        if layer is None or layer.SetMetadataItem(RUN_METADATA, raw) != 0:
+            raise RuntimeError(f"cannot save the run record in {path}")
+        if ds.FlushCache() not in (None, 0):
+            raise RuntimeError(f"cannot flush the run record in {path}")
+    finally:
+        layer = None
+        ds = None
+
+
 def exists_on_disk(path: "str | Path") -> bool:
     """True when the data file, any of its parts, or the ``.qml`` it would get is there already (an old style
     file, perhaps read-only or open elsewhere, is never written over either)."""
     qml = style_file(path)
-    return any(p.exists() for p in _sidecars(Path(path))) or (qml is not None and qml.exists())
+    record = run_record_file(path)
+    return (any(p.exists() for p in _sidecars(Path(path))) or (qml is not None and qml.exists())
+            or (record is not None and record.exists()))
 
 
 def unique_target(folder: "str | Path", name: str, fmt: str,
@@ -303,10 +374,11 @@ def relative_path(layer_name: str, fmt: str) -> str:
 
 
 def write_lines(path: "str | Path", fmt: str, lines: Sequence[Dict[str, Any]], crs_wkt: str,
-                layer_name: str) -> Dict[str, Any]:
+                layer_name: str, run_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """``lines``: dicts with ``coords`` (map coordinates), ``class_id``, ``class_name``,
     ``length_m`` (true ground metres, written as given).  GeoJSON is reprojected to EPSG:4326 (longitude,
     latitude); GeoPackage and Shapefile keep ``crs_wkt``.  Lines shorter than ``MIN_LINE_M`` are skipped.
+    ``run_record`` holds the run's client_ref and run_id without adding visible fields.
     Returns {path, layer_name, feature_count, format, crs}.
 
     Raises ``ExportError`` when the folder is missing (it is never created), can't be written to, is full or the path
@@ -332,7 +404,9 @@ def write_lines(path: "str | Path", fmt: str, lines: Sequence[Dict[str, Any]], c
     if exists_on_disk(path):
         raise FileExistsError(f"{path} already exists")
     try:
-        return _write(drv, driver, path, fmt, lines, srs if crs_wkt else None, tr, layer_name, bool(crs_wkt))
+        result = _write(drv, driver, path, fmt, lines, srs if crs_wkt else None, tr, layer_name, bool(crs_wkt))
+        write_run_record(path, run_record, result["layer_name"])
+        return result
     except Exception as e:
         _remove_partial(path)
         raise explain(e, path) from e
@@ -345,6 +419,9 @@ def _remove_partial(path: Path) -> None:
     """Delete what a failed ``write_lines`` created (the file, its sidecars, a GeoPackage's journal files); nothing
     else can be at this path, because ``write_lines`` never starts on an existing one."""
     extra = [Path(str(path) + s) for s in ("-journal", "-wal", "-shm")] if path.suffix.lower() == ".gpkg" else []
+    record = run_record_file(path)
+    if record is not None:
+        extra.append(record)
     for p in list(_sidecars(path)) + extra:
         _remove_quietly(p)
 

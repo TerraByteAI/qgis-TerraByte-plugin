@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from qgis.core import Qgis, QgsProject, QgsRasterLayer
 from qgis.PyQt.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
-from qgis.PyQt.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QTransform
+from qgis.PyQt.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QTransform
 from qgis.PyQt.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
                                  QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
                                  QPushButton, QScrollArea, QSizePolicy, QStyle,
@@ -22,7 +22,8 @@ from .overlay_hooks import MessageBarHook
 from ..widgets import (FitScrollArea, SCROLLBAR_QSS, style_combo_popup, card_dialog, class_swatch, message_bar_inset, Meter, MonoNumberLabel, Screen, SectionHeading, Swatch, button, card, hairline, hbox, label,
                        name_combo, set_tip, track, vbox)
 from . import registry
-from .review_session import DEFAULT_OFF, ReviewSession
+from .review_session import DEFAULT_OFF, DELETE_LINE_COMMAND, ReviewSession
+from .review_source import SourceBackupError, is_exported_roads
 from ...core.numbers import count, counted
 from ...cloud.grid import km2_label
 
@@ -82,6 +83,7 @@ def review_chip_text(sess) -> str:
 GAP_STEP_M, GAP_MAX_M = 0.5, 12.0
 GAP_DEBOUNCE_MS = 150
 NO_PLACE_TEXT = "Couldn't place this run's lines on the map. The details are in the Road Extractor message log."
+SAVE_UNAVAILABLE = "This file can't be changed here. Use Save as new file…"
 
 
 def teardown(ctx) -> None:
@@ -136,6 +138,53 @@ def start_review(ctx, result: Dict[str, Any], summary: Optional[Dict[str, Any]] 
     ctx.go("RV-Keep", direct_export=True)
 
 
+def can_start_edit(ctx) -> bool:
+    if _session(ctx) is not None:
+        return False
+    guard = getattr(ctx, "leave_guard", None)
+    if guard is not None:
+        return not (guard.run_at_stake() or guard.card_at_stake())
+    run = getattr(ctx, "run", None)
+    return not (getattr(run, "running", False) or getattr(run, "checking", False)
+                or getattr(run, "review_fetch", None) is not None)
+
+
+def start_edit(ctx, layer) -> None:
+    if not can_start_edit(ctx) or not is_exported_roads(layer) or QgsProject.instance().mapLayer(layer.id()) is None:
+        return
+    try:
+        sess = ReviewSession.from_layer(ctx, layer)
+    except (ValueError, RuntimeError) as e:
+        _log(f"Editing {layer.name()}: {e}")
+        ctx.iface.messageBar().pushMessage("Road Extractor", "Couldn't open this roads layer for editing.",
+                                           Qgis.MessageLevel.Warning, 8)
+        return
+    from .extract import let_go_of_run
+
+    let_go_of_run(ctx)
+    ctx.after_leave = None
+    ctx.review = sess
+    _guard(ctx)
+    sess.lost.connect(lambda: review_lost(ctx, sess))
+    ctx.go("RV-Keep")
+
+
+def ask_edit_exit(ctx, after=None):
+    existing = ctx.dialogs.get("RV-Exit")
+    if existing is not None:
+        return existing
+    ctx.after_leave = after
+    return ctx.go("RV-Exit")
+
+
+def _finish_edit_exit(ctx, board="EX-Start") -> None:
+    after, ctx.after_leave = ctx.after_leave, None
+    teardown(ctx)
+    ctx.go(board)
+    if after is not None:
+        QTimer.singleShot(0, after)
+
+
 def review_lost(ctx, sess) -> None:
     """The review layer or its group was removed by hand: the lines are gone.  End the review with a plain message
     and go to the start screen."""
@@ -146,9 +195,9 @@ def review_lost(ctx, sess) -> None:
     except Exception:
         ctx.review = None
     try:
-        ctx.iface.messageBar().pushMessage(
-            "Road Extractor", "The review layer was removed. The lines are gone.",
-            Qgis.MessageLevel.Warning, 10)
+        message = ("Editing ended because a layer was removed." if sess.edit_mode
+                   else "The review layer was removed. The lines are gone.")
+        ctx.iface.messageBar().pushMessage("Road Extractor", message, Qgis.MessageLevel.Warning, 10)
     except Exception:  # nosec B110
         pass
     if ctx.current_board.startswith("RV-") or ctx.dialogs.get("RV-Exit") is not None:
@@ -341,6 +390,24 @@ class _NoDoubleClick(QObject):
         return ev.type() == QEvent.Type.MouseButtonDblClick
 
 
+class _DismissDetach(QObject):
+    """Dismiss Detach on presses handled by other map overlays."""
+
+    def __init__(self, overlays):
+        super().__init__()
+        self._overlays = weakref.ref(overlays)
+
+    def eventFilter(self, _widget, event):
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            overlays = self._overlays()
+            if overlays is not None and (session := overlays._sess) is not None:
+                try:
+                    session.hide_detach()
+                except RuntimeError:
+                    pass
+        return False
+
+
 class _RearmFilter(QObject):
     """Coming back to the panel (mouse in, click, focus) or to the QGIS window puts the review tool back on the
     canvas, the way the draw screen does for its rectangle tool.  The filter sits on the screen and the panel only (the
@@ -351,14 +418,17 @@ class _RearmFilter(QObject):
         super().__init__(screen)
         self._ref = weakref.ref(screen)
 
-    def rearm(self) -> None:
+    def rearm(self, *, mouse_pressed: bool = False) -> None:
         scr = self._ref()
         if scr is None:
             return
         try:
             s = scr.sess
-            if s is not None and not s.closed and scr.ctx.current_board == "RV-Keep" and s.rearm():
-                scr._sync_tool_hint()
+            if s is not None and not s.closed and scr.ctx.current_board == "RV-Keep":
+                if mouse_pressed:
+                    s.hide_detach()
+                if s.rearm():
+                    scr._sync_tool_hint()
         except RuntimeError:
             pass
 
@@ -374,8 +444,9 @@ class _RearmFilter(QObject):
             pass
 
     def eventFilter(self, o, ev):
-        if ev.type() in (QEvent.Type.Enter, QEvent.Type.MouseButtonPress, QEvent.Type.FocusIn):
-            self.rearm()
+        kind = ev.type()
+        if kind in (QEvent.Type.Enter, QEvent.Type.MouseButtonPress, QEvent.Type.FocusIn):
+            self.rearm(mouse_pressed=kind == QEvent.Type.MouseButtonPress)
         return False
 
 
@@ -469,16 +540,26 @@ class MapOverlays:
                                     f"border:1px solid rgba(200,173,255,0.45);font-family:{MONO};font-size:10px;"
                                     f"padding:4px 10px;")
         self.delete_chip = self._mk_delete_chip()
+        self.detach_chip = self._mk_detach_chip()
         self.toast = self._mk_toast()
+        self._dismiss_detach = _DismissDetach(self)
+        for w in (self.pill, self.chip, self.legend, self.tag, self.line_tag, self.delete_chip, self.toast,
+                  self.toast_undo):
+            w.installEventFilter(self._dismiss_detach)
         try:
             QWidget.setTabOrder(canvas, self.delete_chip)
-            QWidget.setTabOrder(self.delete_chip, self.toast_undo)
+            QWidget.setTabOrder(self.delete_chip, self.detach_chip)
+            QWidget.setTabOrder(self.detach_chip, self.toast_undo)
         except (RuntimeError, TypeError):
             pass
         self._toast_timer = QTimer()
         self._toast_timer.setSingleShot(True)
         self._toast_timer.setInterval(7000)
         self._toast_timer.timeout.connect(self.hide_toast)
+        self._refusal_timer = QTimer()
+        self._refusal_timer.setSingleShot(True)
+        self._refusal_timer.setInterval(2500)
+        self._refusal_timer.timeout.connect(self._sync_selection)
         self._hooks = []
         self._hook(canvas.extentsChanged, self.place)
         self._bar = MessageBarHook(self._on_message_bar, iface)
@@ -525,9 +606,26 @@ class MapOverlays:
         f.setPixelSize(13)
         f.setWeight(QFont.Weight.Medium)
         b.setFont(f)
-        text_w = QFontMetrics(f).horizontalAdvance("Delete line")
+        metrics = QFontMetrics(f)
+        text_w = max(metrics.horizontalAdvance(text) for text in ("Delete line", "Delete segment"))
         b.setFixedWidth(35 + text_w + 14 + max(key.sizeHint().width(), 38) + 8)
         b.clicked.connect(self._on_delete_clicked)
+        b.hide()
+        return b
+
+    def _mk_detach_chip(self) -> QPushButton:
+        b = _own_mouse(QPushButton("Detach", self.host))
+        b.setObjectName("detachLineChip")
+        set_tip(b, "Pull this line away from the junction. Undo joins it again.")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        b.setFixedHeight(34)
+        b.setStyleSheet(f"QPushButton{{background:rgba(7,8,14,0.9);color:{theme.ACCENT};"
+                        f"border:1px solid rgba(200,173,255,0.45);border-radius:17px;"
+                        f"font-size:13px;font-weight:500;padding:0 14px;}}"
+                        f"QPushButton:hover,QPushButton:focus{{border-color:{theme.ACCENT};}}")
+        b.adjustSize()
+        b.clicked.connect(self._on_detach_clicked)
         b.hide()
         return b
 
@@ -563,11 +661,15 @@ class MapOverlays:
         self._sess = sess
         for sig, slot in ((sess.selection_changed, self._on_selection), (sess.line_deleted, self._on_deleted),
                           (sess.line_restored, self._on_restored), (sess.closing, self._on_closing),
-                          (sess.changed, self._on_session_changed)):
+                          (sess.changed, self._on_session_changed), (sess.vertex_refused, self._on_vertex_refused),
+                          (sess.vertex_state_changed, self._sync_selection)):
             try:
                 sig.connect(slot)
             except RuntimeError:
                 pass
+        if sess.tool is not None:
+            sess.tool.drawing_changed.connect(self._sync_selection)
+        self._sync_selection()
 
     def unbind(self) -> None:
         s, self._sess = self._sess, None
@@ -575,11 +677,18 @@ class MapOverlays:
             return
         for sig, slot in ((s.selection_changed, self._on_selection), (s.line_deleted, self._on_deleted),
                           (s.line_restored, self._on_restored), (s.closing, self._on_closing),
-                          (s.changed, self._on_session_changed)):
+                          (s.changed, self._on_session_changed), (s.vertex_refused, self._on_vertex_refused),
+                          (s.vertex_state_changed, self._sync_selection)):
             try:
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
+        if s.tool is not None:
+            try:
+                s.tool.drawing_changed.disconnect(self._sync_selection)
+            except (RuntimeError, TypeError):
+                pass
+        self._refusal_timer.stop()
         self._hide_selection()
         self.hide_toast()
 
@@ -587,18 +696,49 @@ class MapOverlays:
         self.unbind()
 
     def _on_session_changed(self) -> None:
-        self.place()
+        if self._sess is not None and self._sess.layer.undoStack().undoText() != DELETE_LINE_COMMAND:
+            self.hide_toast()
+        self._sync_selection()
 
-    def _on_selection(self, lid: int) -> None:
+    def _on_selection(self, _lid: int) -> None:
+        self._refusal_timer.stop()
+        self._sync_selection()
+
+    def _on_vertex_refused(self) -> None:
+        self._refusal_timer.start()
+        self._sync_selection()
+
+    def _sync_selection(self) -> None:
         if self._dead:
             return
         s = self._sess
-        ln = s.selected_line() if (s is not None and lid >= 0) else None
-        if ln is None:
+        ln = s.selected_line() if s is not None else None
+        drawing = s is not None and s.tool is not None and s.tool.drawing
+        if ln is None or drawing:
             self._hide_selection()
+            if self._refusal_timer.isActive():
+                self.line_tag.setText("Points stay inside your area")
+                self.line_tag.show()
+                self.line_tag.raise_()
+            self.place()
             return
-        self.line_tag.setText(f"{theme.CLASS_NAMES.get(ln['class_id'], 'Line')} · {_fmt_len(ln['length_m'])}")
+        segment = s.selected_segment()
+        if self._refusal_timer.isActive():
+            text = "Points stay inside your area"
+        elif (junction_count := s.junction_count()) > 1:
+            text = f"Junction · {_plural(junction_count, 'line', 'lines')}"
+        else:
+            class_name = theme.CLASS_NAMES.get(ln["class_id"], "Line")
+            if segment is None:
+                text = f"{class_name} · {_fmt_len(ln['length_m'])}"
+            else:
+                length = s.px_len_m(s.to_px(segment.asPolyline()))
+                text = f"{class_name} · segment · {_fmt_len(length)}"
+        self.line_tag.setText(text)
         self.line_tag.show()
+        self.delete_chip.setText("Delete segment" if segment is not None else "Delete line")
+        set_tip(self.delete_chip, "Delete the selected segment. Undo brings it back." if segment is not None
+                else "Delete the whole line. Undo brings it back.")
         self.delete_chip.setVisible(s.can_delete_selected_line())
         self.line_tag.raise_()
         self.delete_chip.raise_()
@@ -606,7 +746,8 @@ class MapOverlays:
 
     def _hide_selection(self) -> None:
         self._focus_back_to_map(self.delete_chip)
-        for w in (self.line_tag, self.delete_chip):
+        self._focus_back_to_map(self.detach_chip)
+        for w in (self.line_tag, self.delete_chip, self.detach_chip):
             try:
                 w.hide()
             except RuntimeError:
@@ -648,6 +789,12 @@ class MapOverlays:
     def _on_delete_clicked(self) -> None:
         if self._sess is not None:
             self._sess.handle_action("delete")
+
+    def _on_detach_clicked(self) -> None:
+        s = self._sess
+        if s is not None and (lid := s.selected_id()) is not None and (index := s.detach_index) is not None:
+            s.hide_detach()
+            s.detach_vertex(lid, index)
 
     def _on_undo_clicked(self) -> None:
         if self._sess is not None:
@@ -691,6 +838,8 @@ class MapOverlays:
         if w is not None:
             w.setParent(self.host)
             _own_mouse(w)
+            for child in (w, *w.findChildren(QWidget)):
+                child.installEventFilter(self._dismiss_detach)
             w.show()
         self.place()
 
@@ -728,10 +877,11 @@ class MapOverlays:
             mv(self.callout, max(0, cw - self.callout.width() - 16), max(0, ch - self.callout.height() - 16))
         s = self._sess
         sel = s.selected_id() if s is not None else None
-        if sel is not None and self.line_tag.isVisibleTo(self.canvas):
-            a = s.line_anchor_canvas_px(sel)
-            if a is not None:
-                self.line_tag.adjustSize()
+        if self.line_tag.isVisibleTo(self.canvas):
+            self.line_tag.adjustSize()
+            if sel is None or (s.tool is not None and s.tool.drawing):
+                mv(self.line_tag, 16, top + self.chip.height() + 8)
+            elif (a := s.line_anchor_canvas_px(sel)) is not None:
                 bw = max(self.delete_chip.width(), self.line_tag.width())
                 bh = self.delete_chip.height() if self.delete_chip.isVisibleTo(self.canvas) else 0
                 x = min(max(8, a[0]), max(8, cw - bw - 8))
@@ -742,6 +892,19 @@ class MapOverlays:
                     ty = y + bh + 4
                 mv(self.delete_chip, x, y)
                 mv(self.line_tag, x, ty)
+        a = s.detach_anchor_canvas_px() if sel is not None else None
+        b = self.detach_chip
+        if a is not None and 0 <= a[0] < cw and 0 <= a[1] < ch:
+            x = a[0] + 12
+            if x + b.width() > cw - 8:
+                x = max(8, a[0] - b.width() - 12)
+            y = min(max(8, a[1] - b.height() // 2), max(8, ch - b.height() - 8))
+            mv(b, x, y)
+            b.show()
+            b.raise_()
+        elif not b.isHidden():
+            self._focus_back_to_map(b)
+            b.hide()
         if self.toast.isVisibleTo(self.canvas):
             self.toast.adjustSize()
             mv(self.toast, max(0, (cw - self.toast.width()) // 2), max(0, ch - self.toast.height() - 16))
@@ -767,7 +930,8 @@ class MapOverlays:
             except (RuntimeError, TypeError):
                 pass
         self._hooks = []
-        for w in (self.pill, self.chip, self.legend, self.tag, self.line_tag, self.delete_chip, self.toast):
+        for w in (self.pill, self.chip, self.legend, self.tag, self.line_tag, self.delete_chip, self.detach_chip,
+                  self.toast):
             _delete_now(w)
 
 
@@ -904,7 +1068,9 @@ class ReviewScreen(Screen):
         foot = QWidget()
         foot.setObjectName("reviewFooter")
         foot.setStyleSheet(f"QWidget#reviewFooter{{background:{theme.BG_COVER};}}")
-        self.footer = hbox(foot, margins=(14, 4, 14, 16), spacing=8)
+        self.footer_column = vbox(foot, margins=(14, 4, 14, 16), spacing=8)
+        self.footer = hbox(spacing=8)
+        self.footer_column.addLayout(self.footer)
         root.addWidget(foot)
         self.steps_holder = vbox(spacing=0)
         self.nav: Optional[StepNav] = None
@@ -932,6 +1098,12 @@ class ReviewScreen(Screen):
     def before_close(self) -> bool:
         """Close x on any review step: ask RV-Exit when lines exist, else drop the review and close."""
         s = self.sess
+        if s is not None and s.edit_mode:
+            if s.has_unsaved_edits():
+                ask_edit_exit(self.ctx, self.ctx.panel.close_panel)
+                return False
+            _finish_edit_exit(self.ctx)
+            return True
         if s is None or not s.has_lines():
             self.drop_review()
             return True
@@ -1057,6 +1229,10 @@ class RvKeep(ReviewScreen):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.add_nav()
+        self.edit_heading = label(h2=True, name="editLayerHeading")
+        self.edit_heading.setTextFormat(Qt.TextFormat.PlainText)
+        self.edit_heading.hide()
+        self.body.addWidget(self.edit_heading)
         display = card(name="mapDisplayCard")
         display_col = vbox(display, margins=(14, 12, 14, 12), spacing=8)
         display_header = hbox(spacing=8)
@@ -1125,8 +1301,8 @@ class RvKeep(ReviewScreen):
         display_col.addLayout(class_grid)
         self.body.addWidget(display)
 
-        cleanup = card(name="boundaryCleanupCard")
-        col = vbox(cleanup, margins=(14, 14, 14, 14), spacing=14)
+        self.cleanup_card = card(name="boundaryCleanupCard")
+        col = vbox(self.cleanup_card, margins=(14, 14, 14, 14), spacing=14)
         col.addLayout(_review_help_heading(
             "Boundary stitching", "boundaryStitching",
             "Joins line ends that meet across a tile edge.\n"
@@ -1228,13 +1404,55 @@ class RvKeep(ReviewScreen):
         self._gap_timer.setInterval(GAP_DEBOUNCE_MS)
         self._gap_timer.timeout.connect(self._refresh_cleanup)
         self.cleanup_stitched.toggled.connect(self._refresh_cleanup)
-        self.body.addWidget(cleanup)
+        self.body.addWidget(self.cleanup_card)
         c4 = card(name="removeCard")
         l4 = vbox(c4, margins=(14, 14, 14, 14), spacing=8)
         l4.addLayout(_review_help_heading(
-            "Remove lines", "removeLines",
-            "Click a line on the map, then press Delete to remove the whole line. Undo brings it back.",
+            "Edit lines", "removeLines",
+            "Click a line to select it. Drag a white point to move it; it snaps to nearby lines "
+            "(hold Shift to place it freely). Press Delete to remove the line. Undo takes back the last edit. "
+            "Right-click on the map also starts a line.",
         ))
+        self.kept_unclassified_note = label(muted=True, name="unclassifiedLinesNote")
+        self.kept_unclassified_note.hide()
+        l4.addWidget(self.kept_unclassified_note)
+        draw_row = hbox(spacing=8)
+        self.draw_btn = button("Draw line", name="drawLineButton", on_click=self._toggle_drawing)
+        self.draw_btn.setMinimumHeight(34)
+        draw_row.addWidget(self.draw_btn)
+        self.draw_class_combo = QComboBox()
+        self.draw_class_combo.setObjectName("drawClassCombo")
+        name_combo(self.draw_class_combo, "Line class")
+        self.draw_class_combo.setMinimumHeight(34)
+        self.draw_class_combo.setIconSize(QSize(20, 10))
+        self.draw_class_combo.setStyleSheet(
+            f"QComboBox{{padding:0 8px; font-size:13px;}}"
+            f"QComboBox:focus{{border-color:{theme.ACCENT};}}"
+            f"QComboBox:disabled{{color:{theme.TEXT_2};}}"
+        )
+        style_combo_popup(self.draw_class_combo)
+        self._draw_class_items = []
+        for cid, _key, name, _colour in theme.CLASSES:
+            swatch = class_swatch(cid)
+            pixmap = QPixmap(swatch.size())
+            pixmap.fill(Qt.GlobalColor.transparent)
+            swatch.render(pixmap, flags=QWidget.RenderFlag.DrawChildren)
+            self.draw_class_combo.addItem(QIcon(pixmap), name, cid)
+            self._draw_class_items.append((QIcon(pixmap), name, cid))
+        self.draw_class_combo.setCurrentIndex(self.draw_class_combo.findData(2))
+        self.draw_class_combo.currentIndexChanged.connect(self._pick_draw_class)
+        draw_row.addWidget(self.draw_class_combo, 1)
+        self.draw_cancel = button("Cancel", link=True, name="cancelDrawButton", on_click=self._cancel_drawing)
+        self.draw_cancel.hide()
+        draw_row.addWidget(self.draw_cancel)
+        l4.addLayout(draw_row)
+        self.draw_extension_hint = label("", muted=True, name="drawExtensionHint")
+        self.draw_extension_hint.hide()
+        l4.addWidget(self.draw_extension_hint)
+        self.draw_hint = label("Click to add points. Enter finishes, Backspace removes the last point, Esc cancels.",
+                               muted=True, name="drawHint")
+        self.draw_hint.hide()
+        l4.addWidget(self.draw_hint)
         self.remove_hint = label("", muted=True, name="removeHint")
         self.remove_hint.hide()
         l4.addWidget(self.remove_hint)
@@ -1273,9 +1491,8 @@ class RvKeep(ReviewScreen):
         self.deleted_row = QWidget()
         self.deleted_row.setObjectName("deletedRow")
         dr = hbox(self.deleted_row, spacing=10)
-        self.deleted_label = QLabel()
+        self.deleted_label = MonoNumberLabel(wrap=True)
         self.deleted_label.setObjectName("deletedCount")
-        self.deleted_label.setTextFormat(Qt.TextFormat.RichText)
         self.deleted_label.setStyleSheet("font-size:13px;font-weight:500;")
         self.undo_link = QPushButton("Undo")
         self.undo_link.setObjectName("undoLink")
@@ -1298,8 +1515,27 @@ class RvKeep(ReviewScreen):
         self.next_btn.clicked.connect(self._open_export)
         self.footer.addWidget(self.exit_btn)
         self.footer.addWidget(self.next_btn, 1)
+        self.save_btn = primary_pill("Save", "saveButton", arrow="download")
+        self.save_btn.clicked.connect(lambda: self.save_in_place())
+        self.save_btn.hide()
+        self.footer.addWidget(self.save_btn, 1)
+        self.edit_footer = QWidget()
+        edit_actions = vbox(self.edit_footer, spacing=6)
+        self.save_error = label(danger=True, name="saveError")
+        self.save_error.hide()
+        edit_actions.addWidget(self.save_error)
+        self.save_hint = label(SAVE_UNAVAILABLE, muted=True, name="saveHint")
+        self.save_hint.hide()
+        edit_actions.addWidget(self.save_hint)
+        self.save_as_link = button("Save as new file…", link=True, name="saveAsNewFileLink",
+                                   on_click=lambda: ctx.go("RV-Export"))
+        edit_actions.addWidget(self.save_as_link, 0, Qt.AlignmentFlag.AlignLeft)
+        self.edit_footer.hide()
+        self.footer_column.addWidget(self.edit_footer)
         self.direct_export = False
         self._bound = None
+        self._replace_confirmed = False
+        self._saving = False
         self._rearm = _RearmFilter(self)
         self._rearm_on: List[Any] = []
         for w in (self, getattr(ctx, "panel", None)):
@@ -1371,22 +1607,25 @@ class RvKeep(ReviewScreen):
     def _unbind(self) -> None:
         old, self._bound = self._bound, None
         if old is not None:
-            try:
-                old.changed.disconnect(self.refresh)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                old.tool_state.disconnect(self._sync_tool_hint)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                old.selection_changed.disconnect(self._sync_delete)
-            except (RuntimeError, TypeError):
-                pass
+            for signal, slot in ((old.changed, self.refresh), (old.tool_state, self._sync_tool_hint),
+                                 (old.selection_changed, self._sync_selection_controls),
+                                 (old.stitch_undone, self._show_original)):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            if old.tool is not None:
+                try:
+                    old.tool.drawing_changed.disconnect(self._sync_selection_controls)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _show_original(self) -> None:
+        self.cleanup_original.setChecked(True)
 
     def _refresh_cleanup(self, *_args) -> None:
         s = self._bound
-        if s is None or s.closed or s.step != "keep":
+        if s is None or s.closed or s.edit_mode or s.step != "keep":
             return
         gap = self._cleanup_gap_m
         if gap is None:
@@ -1456,17 +1695,77 @@ class RvKeep(ReviewScreen):
         if s is not None and not s.closed:
             s.set_show_tile_grid(on)
 
+    def _toggle_drawing(self) -> None:
+        s = self._bound
+        if s is None or s.closed or s.tool is None:
+            return
+        if s.tool.drawing:
+            s.tool.finish_drawing()
+        else:
+            s.tool.start_drawing(self.draw_class_combo.currentData())
+
+    def _cancel_drawing(self) -> None:
+        s = self._bound
+        if s is not None and not s.closed and s.tool is not None:
+            s.tool.cancel_drawing()
+
+    def _pick_draw_class(self, _index: int) -> None:
+        s = self._bound
+        if s is not None and not s.closed and s.tool is not None:
+            s.tool.set_draw_class(self.draw_class_combo.currentData())
+
+    def _sync_selection_controls(self, *_args) -> None:
+        s = self._bound
+        if s is not None and not s.closed and s.tool is not None and not s.tool.drawing:
+            s.tool.set_draw_class(s.tool.default_draw_class())
+        self._sync_delete()
+        self._sync_drawing()
+
+    def _sync_drawing(self) -> None:
+        s = self._bound
+        tool = s.tool if s is not None and not s.closed else None
+        drawing = tool is not None and tool.drawing
+        extending = drawing and tool.extension is not None
+        available = [item for item in self._draw_class_items if s is not None and s.class_on[item[2]]]
+        self.draw_class_combo.blockSignals(True)
+        if [self.draw_class_combo.itemData(i) for i in range(self.draw_class_combo.count())] != [i[2] for i in available]:
+            self.draw_class_combo.clear()
+            for icon, name, cid in available:
+                self.draw_class_combo.addItem(icon, name, cid)
+        if tool is not None and not s.class_on.get(tool.draw_class, False):
+            if drawing:
+                tool.cancel_drawing()
+                drawing = extending = False
+            tool.set_draw_class(tool.default_draw_class())
+        self.draw_class_combo.blockSignals(False)
+        self.draw_btn.setText("Finish" if drawing else "Draw line")
+        self.draw_btn.setEnabled(tool is not None and bool(available))
+        set_tip(self.draw_btn, "" if available else "Switch on a class under Lines to keep first.")
+        self.draw_cancel.setVisible(drawing)
+        self.draw_hint.setVisible(drawing)
+        self.draw_class_combo.setEnabled(tool is not None and bool(available) and not extending)
+        if tool is not None:
+            self.draw_class_combo.blockSignals(True)
+            self.draw_class_combo.setCurrentIndex(self.draw_class_combo.findData(tool.draw_class))
+            self.draw_class_combo.blockSignals(False)
+        self.draw_extension_hint.setText(f"Extending {theme.CLASS_NAMES[tool.draw_class]}" if extending else "")
+        self.draw_extension_hint.setVisible(extending)
+        self.undo_link.setEnabled(s is not None and not s.closed and not drawing and s.can_undo())
+
     def _sync_delete(self, *_a) -> None:
-        """Delete selected line is on while a line is selected (a selection change emits no ``changed``)."""
+        """Keep the delete control in sync with the selection (which emits no ``changed``)."""
         s = self.sess
-        editable = s is not None and not s.closed and s.can_delete_selected_line()
+        selected = s is not None and not s.closed and s.selected_id() is not None
+        editable = selected and s.can_delete_selected_line()
+        drawing = s is not None and s.tool is not None and s.tool.drawing
+        target = "segment" if selected and s.selected_segment() is not None else "line"
+        self.delete_btn.setText(f"Delete selected {target}")
+        set_tip(self.delete_btn, f"Delete the {target} selected on the map. Undo brings it back.")
         self.delete_btn.setEnabled(editable)
-        hint = ""
-        if s is not None and not s.closed and s.selected_id() is not None and not editable:
-            hint = ("Click Stitch to edit this line, or choose Original to edit a source line."
-                    if self.cleanup_stitched.isChecked() else "Choose Stitched to edit the applied line.")
+        self.delete_row.setVisible(not drawing)
+        hint = "Choose Stitched to edit the applied line." if selected and not editable else ""
         self.remove_hint.setText(hint)
-        self.remove_hint.setVisible(bool(hint))
+        self.remove_hint.setVisible(bool(hint) and not drawing)
 
     def _delete_selected(self) -> None:
         s = self.sess
@@ -1481,47 +1780,105 @@ class RvKeep(ReviewScreen):
         self._flush_gap()
         self.ctx.go("RV-ExportDialog" if self.direct_export else "RV-Export")
 
+    def save_in_place(self, error_label=None) -> None:
+        """Confirm the replacement, then save the edits to the source file; the edit stays open if the write fails."""
+        s = self.sess
+        if s is None or not s.edit_mode or self._saving or not s.can_save_in_place():
+            return
+        self.save_error.hide()
+        if error_label is not None:
+            error_label.hide()
+
+        def write():
+            if self.sess is not s or self._saving:
+                return
+            self._replace_confirmed = True
+            self._saving = True
+            try:
+                info = s.save_in_place()
+            except Exception as e:
+                _log(f"Save to {s.source.path} failed: {type(e).__name__}: {e}")
+                message = (e.user_text if isinstance(e, SourceBackupError) else
+                           "Couldn't save changes to this file. Try again or use Save as new file…")
+                for target in (self.save_error, error_label):
+                    if target is not None:
+                        target.setText(message)
+                        target.show()
+                return
+            finally:
+                self._saving = False
+            _record_edit_save(self.ctx, info)
+            _finish_edit_exit(self.ctx, "RV-Results")
+
+        if not self._replace_confirmed:
+            self.ctx.go("RV-Replace", on_confirm=write)
+        elif s.hidden_line_count:
+            self.ctx.go("RV-SaveHidden", on_confirm=write)
+        else:
+            write()
+
+    def _configure_mode(self, s: ReviewSession, direct_export: bool) -> None:
+        editing = s.edit_mode
+        self.direct_export = direct_export and not editing
+        margins = (20, 16, 20, 12) if direct_export else (14, 14, 14, 8)
+        self.body.setContentsMargins(*margins)
+        self.body.setSpacing(16 if direct_export else 10)
+        self.nav.setVisible(not (editing or direct_export))
+        self.edit_heading.setText(f"Editing {s.source.layer.name()}" if editing else "")
+        self.edit_heading.setVisible(editing)
+        inferred = None if editing else s.tiles_inferred
+        self.summary_tiles.setText(f"{_plural(inferred, 'tile', 'tiles')} inferred" if inferred is not None else "")
+        self.summary_tiles.setVisible(inferred is not None)
+        note = ""
+        if not editing:
+            note = held_note(s) if s.partial else (stopped_note(s.tiles_charged, s.tiles_planned) if s.stopped else "")
+        self.summary_note.setText(note)
+        self.summary_note.setVisible(bool(note))
+        self.cleanup_card.setVisible(not editing)
+        self.tile_grid_check.setVisible(not editing or s.has_tile_grid)
+        unclassified = s.kept_unclassified_count if editing else 0
+        kept = _plural(unclassified, "line without a road class is kept as it is",
+                       "lines without a road class are kept as they are")
+        self.kept_unclassified_note.setText(f"{kept}.")
+        self.kept_unclassified_note.setVisible(unclassified > 0)
+        self.exit_btn.setText("Discard…" if self.direct_export else "Exit")
+        self.next_btn.setText("Export…" if self.direct_export else "Next")
+        self.next_btn.setVisible(not editing)
+        self.save_btn.setVisible(editing)
+        self.edit_footer.setVisible(editing)
+
     def on_show(self, direct_export: bool = False, **kw) -> None:
         s = self.sess
         if s is None:
             return
-        self.direct_export = direct_export
-        margins = (20, 16, 20, 12) if direct_export else (14, 14, 14, 8)
-        self.body.setContentsMargins(*margins)
-        self.body.setSpacing(16 if direct_export else 10)
-        self.nav.setVisible(not direct_export)
-        inferred = s.tiles_inferred
-        self.summary_tiles.setText(f"{_plural(inferred, 'tile', 'tiles')} inferred" if inferred is not None else "")
-        self.summary_tiles.setVisible(inferred is not None)
-        note = held_note(s) if s.partial else (stopped_note(s.tiles_charged, s.tiles_planned) if s.stopped else "")
-        self.summary_note.setText(note)
-        self.summary_note.setVisible(bool(note))
-        self.exit_btn.setText("Discard…" if direct_export else "Exit")
-        self.next_btn.setText("Export…" if direct_export else "Next")
+        self._configure_mode(s, direct_export)
         s.step = "keep"
         for check, on in ((self.vertices_check, s.show_vertices), (self.tile_grid_check, s.show_tile_grid)):
             check.blockSignals(True)
             check.setChecked(on)
             check.blockSignals(False)
         s.set_display_active(True)
-        if self._bound is not s:
+        binding = self._bound is not s
+        if binding:
             self._unbind()
+            self._replace_confirmed = False
+            self.save_error.hide()
             self._cleanup_gap_m = None
             self.cleanup_stitched.setChecked(True)
             self._bound = s
             s.changed.connect(self.refresh)
             s.tool_state.connect(self._sync_tool_hint)
-            s.selection_changed.connect(self._sync_delete)
+            s.selection_changed.connect(self._sync_selection_controls)
+            s.stitch_undone.connect(self._show_original)
             s.refresh_display()
-        for cid, cb in self.class_checks.items():
-            cb.blockSignals(True)
-            cb.setChecked(s.class_on[cid])
-            cb.blockSignals(False)
         s.zoom_to_area()
         ov = self.overlays()
-        ov.set(chip=review_chip_text(s))
-        ov.bind(s)
+        ov.set(chip="" if s.edit_mode else review_chip_text(s))
         s.activate_tool()
+        if binding:
+            s.tool.drawing_changed.connect(self._sync_selection_controls)
+            self._sync_selection_controls()
+        ov.bind(s)
         self._watch_panel_presses()
         self._sync_tool_hint()
         self.refresh()
@@ -1538,20 +1895,40 @@ class RvKeep(ReviewScreen):
         s = self.sess
         if s is None or s.closed:
             return
-        self.next_btn.setEnabled(not self.direct_export or any(s.visible(line) for line in s.lines.values()))
+        if s.edit_mode:
+            can_save = s.can_save_in_place()
+            self.save_btn.setEnabled(can_save)
+            self.save_hint.setVisible(not can_save)
+            hint = (f"Stop editing {s.source.layer.name()} in QGIS first."
+                    if s.source.layer.isEditable() else SAVE_UNAVAILABLE)
+            self.save_hint.setText(hint)
+            set_tip(self.save_btn, "" if can_save else hint)
+        else:
+            self.next_btn.setEnabled(not self.direct_export or any(s.visible(line) for line in s.lines.values()))
         for cid, class_label in self.class_labels.items():
             on = s.class_on[cid]
+            check = self.class_checks[cid]
+            if check.isChecked() != on:
+                check.blockSignals(True)
+                check.setChecked(on)
+                check.blockSignals(False)
             colour = theme.TEXT if on else theme.TEXT_2
             class_label.setStyleSheet(f"font-size:14px;color:{colour};")
             self.class_fx[cid].setOpacity(1.0 if on else 0.45)
-        n = s.deleted_count
         self._sync_tool_hint()
         self._sync_delete()
+        self._sync_drawing()
         self._refresh_cleanup()
-        self.deleted_row.setVisible(n > 0)
-        self.deleted_label.setText(f"<span style=\"font-family:'IBM Plex Mono'\">{count(n)}</span> deleted")
-        self.deleted_label.setVisible(n > 0)
-        self.undo_link.setEnabled(s.can_undo())
+        edits = []
+        for n, one, many in ((s.deleted_count, "line deleted", "lines deleted"),
+                             (s.segments_deleted_count, "segment deleted", "segments deleted"),
+                             (s.added_count, "line added", "lines added"),
+                             (s.extended_count, "line extended", "lines extended"),
+                             (s.moved_count, "point moved", "points moved")):
+            if n:
+                edits.append(_plural(n, one, many))
+        self.deleted_label.setText(" · ".join(edits))
+        self.deleted_row.setVisible(bool(edits))
 
     def _undo(self) -> None:
         if self.sess:
@@ -1581,7 +1958,8 @@ class RvExport(ReviewScreen):
         e = card(name="exportCard")
         el = vbox(e, margins=(14, 14, 14, 14))
         if dialog is None:
-            el.addWidget(_card_title("Export"))
+            self.export_heading = _card_title("Export")
+            el.addWidget(self.export_heading)
         g = hbox(spacing=10)
         col1 = vbox(spacing=5)
         col1.addWidget(caps(label("Layer name", mono=True, wrap=False)))
@@ -1759,8 +2137,11 @@ class RvExport(ReviewScreen):
         self.add_map.setChecked(s.export_add_to_map)
         self._loading = False
         self.export_err.hide()
-        self.summary_tiles.setText(_tiles_caption(s))
+        self.summary_tiles.setText("" if s.edit_mode else _tiles_caption(s))
+        self.summary_tiles.setVisible(not s.edit_mode)
         if self.dialog is None:
+            self.nav.setVisible(not s.edit_mode)
+            self.export_heading.text.setText("Save as new file" if s.edit_mode else "Export")
             self.overlays().set()
             s.zoom_to_area()
         self._sync_stitch_first(checked=True)
@@ -1782,7 +2163,8 @@ class RvExport(ReviewScreen):
         counts = s.export_counts(self.stitch_first.isChecked())
         lines = _plural(counts["lines"], "line", "lines")
         self.summary.setText(f"{lines} · {length_text(counts['km'])}")
-        self.export_btn.setText(f"Export {lines}")
+        action = "Save" if s.edit_mode else "Export"
+        self.export_btn.setText(f"{action} {lines}")
         self.export_btn.setEnabled(counts["lines"] > 0)
         if self.dialog is None:
             self.lengths.set_values(counts["km_by_class"])
@@ -1790,6 +2172,14 @@ class RvExport(ReviewScreen):
     def do_export(self) -> None:
         s = self.sess
         if s is None or getattr(self, "_exporting", False):
+            return
+        if s.edit_mode and s.hidden_line_count:
+            self.ctx.go("RV-SaveHidden", on_confirm=lambda: self._write_export(s))
+            return
+        self._write_export(s)
+
+    def _write_export(self, s: ReviewSession) -> None:
+        if self.sess is not s:
             return
         s.export_name = self.name_in.text().strip() or s.export_name
         s.export_format = self.fmt.currentText()
@@ -1814,7 +2204,9 @@ class RvExport(ReviewScreen):
         finally:
             self._exporting = False
         if info is not None:
-            if self.dialog is None:
+            if s.edit_mode:
+                self.ctx.go("RV-Results")
+            elif self.dialog is None:
                 self.ctx.go("RV-Recap")
             else:
                 self.dialog.accept()
@@ -1850,9 +2242,19 @@ def _log(msg: str) -> None:
     log(msg, Qgis.MessageLevel.Warning)
 
 
+def _record_edit_save(ctx, info: Dict[str, Any]) -> None:
+    info.pop("layer", None)
+    info["edited"] = True
+    ctx.extras["last_export"] = info
+
+
 def finish_review(ctx, s: ReviewSession) -> Dict[str, Any]:
     """Export the review lines, close the session and record the saved result."""
     info = s.export()
+    if s.edit_mode:
+        _record_edit_save(ctx, info)
+        teardown(ctx)
+        return info
     try:
         run = getattr(ctx, "run", None)
         info["tiles_used"] = s.tiles_charged
@@ -1879,10 +2281,66 @@ def finish_review(ctx, s: ReviewSession) -> Dict[str, Any]:
     return info
 
 
+def _save_confirmation(ctx, on_confirm, replacing: bool):
+    s = _session(ctx)
+    if s is None or not s.edit_mode:
+        return None
+    dlg = QDialog(ctx.dialogs.get("RV-Exit") or ctx.panel)
+    dlg.setModal(True)
+    dlg.setObjectName("flowDialog")
+    dlg.setStyleSheet(theme.base_qss())
+    card_dialog(dlg)
+    dlg.setFixedWidth(420)
+    layout = vbox(dlg, margins=(22, 20, 22, 18), spacing=10)
+    if replacing:
+        file_name = os.path.basename(s.source.path) or s.source.layer.name()
+        title = f"Replace the lines in {file_name}?"
+    else:
+        title = "Save only visible lines?"
+    dlg.setWindowTitle(title)
+    heading = label(title, h2=True, name="replaceHeading" if replacing else "saveHiddenHeading")
+    heading.setTextFormat(Qt.TextFormat.PlainText)
+    layout.addWidget(heading)
+    if replacing:
+        layout.addWidget(label("This can't be undone.", muted=True))
+    hidden = s.hidden_line_count
+    if hidden:
+        lines = _plural(hidden, "line", "lines")
+        layout.addWidget(label(f"{lines} in hidden classes will be removed from the file.", warn=True,
+                               name="hiddenClassesWarning"))
+    row = hbox(spacing=8)
+    row.addStretch(1)
+    dlg.cancel_btn = button("Cancel", name="cancelReplaceButton" if replacing else "cancelSaveHiddenButton")
+    dlg.cancel_btn.setAutoDefault(False)
+    dlg.cancel_btn.clicked.connect(dlg.reject)
+    dlg.ok_btn = button("Replace" if replacing else "Save", primary=True,
+                        name="replaceButton" if replacing else "saveHiddenButton")
+    dlg.ok_btn.setDefault(True)
+    dlg.ok_btn.setFocus()
+    dlg.ok_btn.clicked.connect(lambda: (dlg.accept(), on_confirm()))
+    row.addWidget(dlg.cancel_btn)
+    row.addWidget(dlg.ok_btn)
+    layout.addLayout(row)
+    return dlg
+
+
+@registry.dialog("RV-Replace")
+def open_replace(ctx, on_confirm, **kw):
+    return _save_confirmation(ctx, on_confirm, replacing=True)
+
+
+@registry.dialog("RV-SaveHidden")
+def open_save_hidden(ctx, on_confirm, **kw):
+    return _save_confirmation(ctx, on_confirm, replacing=False)
+
+
 @registry.dialog("RV-Exit")
 def open_exit(ctx, **kw):
     s = _session(ctx)
     if s is None:
+        return None
+    if s.edit_mode and not s.has_unsaved_edits():
+        _finish_edit_exit(ctx)
         return None
     return ExitDialog(ctx, s, ctx.panel)
 
@@ -1891,6 +2349,7 @@ class ExitDialog(QDialog):
     def __init__(self, ctx, s: ReviewSession, parent=None):
         super().__init__(parent)
         self.ctx, self.s = ctx, s
+        editing = s.edit_mode
         self.direct_export = ctx.current_board == "RV-Results" or (
             ctx.current_board == "RV-Keep" and ctx.panel.screen("RV-Keep").direct_export
         )
@@ -1905,8 +2364,9 @@ class ExitDialog(QDialog):
         lay = vbox(self, margins=(0, 0, 0, 0), spacing=0)
         head = hbox(margins=(24, 20, 20, 0), spacing=10)
         col = vbox(spacing=6)
-        col.addWidget(caps(label("Review · Exit", mono=True, name="exitEyebrow", wrap=False)))
-        h = label("Leave without exporting?", name="exitHeading", wrap=False)
+        col.addWidget(caps(label("Editing · Exit" if editing else "Review · Exit", mono=True, name="exitEyebrow",
+                                 wrap=False)))
+        h = label("Leave without saving?" if editing else "Leave without exporting?", name="exitHeading", wrap=False)
         h.setStyleSheet("font-size:20px;font-weight:400;")
         col.addWidget(h)
         head.addLayout(col, 1)
@@ -1920,12 +2380,15 @@ class ExitDialog(QDialog):
         head.addWidget(self.x_btn, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(head)
         body = vbox(margins=(24, 16, 24, 0), spacing=12)
-        c = s.counts()
-        mono = "<span style=\"font-family:'IBM Plex Mono'\">{}</span>"
-        km_txt = length_text(c["km"])
-        self.summary = QLabel(f"You have {mono.format(count(c['lines']))} {'line' if c['lines'] == 1 else 'lines'} · "
-                              f"{mono.format(km_txt)} that "
-                              f"{'is' if c['lines'] == 1 else 'are'} not exported yet.")
+        if editing:
+            summary = "You have unsaved line edits."
+        else:
+            c = s.counts()
+            mono = "<span style=\"font-family:'IBM Plex Mono'\">{}</span>"
+            km_txt = length_text(c["km"])
+            summary = (f"You have {mono.format(count(c['lines']))} {'line' if c['lines'] == 1 else 'lines'} · "
+                       f"{mono.format(km_txt)} that {'is' if c['lines'] == 1 else 'are'} not exported yet.")
+        self.summary = QLabel(summary)
         self.summary.setObjectName("exitSummary")
         self.summary.setTextFormat(Qt.TextFormat.RichText)
         self.summary.setWordWrap(True)
@@ -1937,7 +2400,9 @@ class ExitDialog(QDialog):
                            "border-radius:10px;}")
         wl = hbox(warn, margins=(12, 10, 12, 10), spacing=10)
         wl.addWidget(_icon_label("warning-triangle", 15, theme.WARNING), 0, Qt.AlignmentFlag.AlignTop)
-        lost = label("Lines you do not export are lost. They cannot be brought back.", name="exitLost")
+        lost_text = ("Edits you do not save are lost. They cannot be brought back." if editing
+                     else "Lines you do not export are lost. They cannot be brought back.")
+        lost = label(lost_text, name="exitLost")
         lost.setStyleSheet(f"font-size:13px;color:{theme.WARNING};background:transparent;border:none;")
         wl.addWidget(lost, 1)
         body.addWidget(warn)
@@ -1950,14 +2415,21 @@ class ExitDialog(QDialog):
         lay.addLayout(eb)
         lay.addWidget(hairline())
         foot = hbox(margins=(24, 16, 24, 20), spacing=10)
-        self.discard_btn = button("Discard and exit", outline_danger=True, name="discardButton")
-        self.keep_btn = button("Keep results" if self.direct_export else "Keep reviewing", name="keepButton")
-        self.export_btn = button("Export first", primary=True, name="exportFirstButton")
+        keep_text = "Keep results" if self.direct_export else "Keep reviewing"
+        self.discard_btn = button("Discard" if editing else "Discard and exit", outline_danger=True, name="discardButton")
+        self.keep_btn = button("Cancel" if editing else keep_text, name="keepButton")
+        self.export_btn = button("Save" if editing else "Export first", primary=True, name="exportFirstButton")
         self.discard_btn.setStyleSheet("QPushButton{min-height:38px;padding:0 18px;font-size:14px;font-weight:500;}")
         self.keep_btn.setStyleSheet(f"QPushButton{{min-height:38px;padding:0 18px;font-size:14px;font-weight:500;"
                                     f"background:{theme.CARD_BG};border:1px solid {theme.BORDER_STRONG};}}")
         self.export_btn.setStyleSheet("QPushButton{min-height:40px;padding:0 22px;font-size:14px;font-weight:500;}")
-        self.export_btn.setDefault(True)
+        can_save = not editing or s.can_save_in_place()
+        self.export_btn.setEnabled(can_save)
+        self.export_btn.setDefault(can_save)
+        if not can_save:
+            set_tip(self.export_btn, f"Stop editing {s.source.layer.name()} in QGIS first."
+                    if s.source.layer.isEditable() else SAVE_UNAVAILABLE)
+            self.keep_btn.setDefault(True)
         self.discard_btn.clicked.connect(self.discard)
         self.keep_btn.clicked.connect(self.cancel)
         self.export_btn.clicked.connect(self.export_first)
@@ -1976,12 +2448,18 @@ class ExitDialog(QDialog):
         self.ctx.close_dialog("RV-Exit")
 
     def export_first(self) -> None:
+        if self.s.edit_mode:
+            self.ctx.panel.screen("RV-Keep").save_in_place(self.error)
+            return
         self.ctx.after_leave = None
         self.ctx.close_dialog("RV-Exit")
         if self.ctx.review is not None:
             self.ctx.go("RV-ExportDialog" if self.direct_export else "RV-Export")
 
     def discard(self) -> None:
+        if self.s.edit_mode:
+            _finish_edit_exit(self.ctx)
+            return
         from .extract import let_go_of_run
 
         after, self.ctx.after_leave = getattr(self.ctx, "after_leave", None), None
@@ -2174,9 +2652,9 @@ class RvRecap(Screen):
         self.imagery.blockSignals(True)
         self.imagery.clear()
         want = info.get("imagery", "")
-        for lyr in QgsProject.instance().mapLayers().values():
-            if isinstance(lyr, QgsRasterLayer) and lyr.providerType() == "gdal":
-                self.imagery.addItem(lyr.name(), lyr.id())
+        from . import extract
+
+        extract.fill_imagery_combo(self.imagery)
         cur = getattr(self.ctx, "imagery", None)
         pick = -1
         for j in range(self.imagery.count()):

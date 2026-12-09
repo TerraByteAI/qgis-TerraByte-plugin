@@ -9,11 +9,11 @@ from typing import List, Optional
 
 from qgis.core import QgsGeometry, QgsProject, QgsRasterLayer, Qgis
 from qgis.PyQt.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
-from qgis.PyQt.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
+from qgis.PyQt.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
                                  QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout, QWidget)
 
-from ...cloud import estimate
+from ...cloud import estimate, webimagery
 from ...cloud.grid import gsd_label, inspect_layer, side_label, compute_grid, tile_cost_label
 from ...cloud.grid import RUN_TILE_LIMIT, area_tiles_label, km2_label, res_label
 from ...core.numbers import count
@@ -40,14 +40,43 @@ def project_rasters() -> List[QgsRasterLayer]:
     return sorted(ls, key=lambda layer: (layer.providerType() != "gdal", layer.name().lower()))
 
 
+def usable_layer(layer) -> bool:
+    """File rasters and allowed online imagery layers can enter the flow."""
+    if not isinstance(layer, QgsRasterLayer) or not layer.isValid():
+        return False
+    return layer.providerType() == "gdal" or (layer.providerType() == "wms"
+            and webimagery.is_web_layer(layer) and inspect_layer(layer).usable)
+
+
 def file_rasters() -> List[QgsRasterLayer]:
-    return [layer for layer in project_rasters() if layer.providerType() == "gdal" and layer.isValid()]
+    """The flow's imagery candidates, file rasters first; blocked web layers never become a selection."""
+    return [layer for layer in project_rasters() if usable_layer(layer)]
+
+
+def fill_imagery_combo(combo) -> None:
+    """Fill the imagery picker.  Blocked online services are listed but cannot be picked; their tooltip says why."""
+    for layer in project_rasters():
+        if layer.providerType() == "gdal" and layer.isValid():
+            combo.addItem(layer.name(), layer.id())
+        elif layer.providerType() == "wms" and webimagery.is_web_layer(layer):
+            info = inspect_layer(layer)
+            source = info.web
+            if source is None:
+                continue
+            text = layer.name() + (" · not allowed" if source.blocked else "")
+            combo.addItem(QIcon(icons.pixmap("globe", 16, theme.TEXT_2)), text, layer.id())
+            item = combo.model().item(combo.count() - 1)
+            item.setToolTip(source.blocked or f"Online imagery from {source.host}")
+            item.setEnabled(info.usable)
+            if not info.usable:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+
 
 
 def selected_layer(ctx) -> Optional[QgsRasterLayer]:
     lid = ctx.extras.get("layer_id")
     lyr = QgsProject.instance().mapLayer(lid) if lid else None
-    if isinstance(lyr, QgsRasterLayer) and lyr.providerType() == "gdal" and lyr.isValid():
+    if usable_layer(lyr):
         return lyr
     files = file_rasters()
     if files:
@@ -75,7 +104,7 @@ def zoom_to_imagery(ctx, info=None, only_if_out_of_view: bool = False) -> bool:
     from qgis.core import QgsRectangle
 
     info = info or ctx.imagery
-    if info is None or not any(info.extent):
+    if info is None or info.is_web or not any(info.extent):
         return False
     canvas = ctx.iface.mapCanvas()
     if only_if_out_of_view and imagery_in_view(canvas, info):
@@ -97,7 +126,7 @@ def class_swatch_name(cid: int) -> str:
 
 
 def route_start(ctx, **_kw) -> str:
-    """EX-Start alias: EX-NoImagery when no file raster is in the project, else EX-Start (a raster that can't
+    """EX-Start alias: EX-NoImagery when no usable imagery is in the project, else EX-Start (a raster that can't
     run leaves ``ctx.imagery`` empty and its reason in ``ctx.extras['imagery_check']``)."""
     if not file_rasters():
         ctx.imagery = None
@@ -122,12 +151,12 @@ RUN_AGAIN_TEXT = "Run the area again"
 
 
 def imagery_in_project(ctx) -> bool:
-    """The raster the flow refers to is a file raster of the open project right now (never a remembered path)."""
+    """The imagery the flow refers to is usable in the open project right now (never a remembered path)."""
     i = ctx.imagery
     if i is None:
         return False
     lyr = QgsProject.instance().mapLayer(getattr(i, "layer_id", None) or "")
-    return isinstance(lyr, QgsRasterLayer) and lyr.providerType() == "gdal"
+    return usable_layer(lyr)
 
 
 def run_gate(run, leave: bool = True) -> bool:
@@ -136,7 +165,7 @@ def run_gate(run, leave: bool = True) -> bool:
     in the standard sentence and (when ``leave``) go to Start."""
     ctx = run.ctx
     lyr = imagery_present(run)
-    if lyr is not None and lyr.providerType() == "gdal":
+    if usable_layer(lyr):
         info = inspect_layer(lyr)
         if info.usable:
             run.imagery = info
@@ -234,6 +263,13 @@ def add_raster(ctx) -> None:
         lyr = QgsRasterLayer(path, os.path.basename(path))
         if lyr.isValid():
             QgsProject.instance().addMapLayer(lyr)
+
+
+def add_online_imagery(ctx) -> None:
+    """Open QGIS's own data source manager on its WMS/WMTS page."""
+    open_page = getattr(ctx.iface, "openDataSourceManagerPage", None)
+    if callable(open_page):
+        open_page("wms")
 
 
 def clear_overlay(ctx) -> None:
@@ -475,7 +511,8 @@ class ExNoImagery(Screen):
         c = card(name="imageryThatWorks")
         cl = vbox(c, margins=(14, 14, 14, 14), spacing=10)
         cl.addWidget(SectionHeading("Imagery that works"))
-        bullets = ["A <b>GeoTIFF</b>, or a <b>JPG or PNG</b> that has a position on the map.",
+        bullets = ["A <b>GeoTIFF</b>, a <b>JPG or PNG</b> with a position on the map, or an "
+                   "<b>online imagery layer</b> (WMTS, WMS or XYZ).",
                    "Colour imagery (red, green, blue).",
                    "<b>60 cm per pixel or sharper</b> works best."]
         self.bullets = []
@@ -488,21 +525,16 @@ class ExNoImagery(Screen):
             self.bullets.append(lb)
             r.addWidget(lb, 1)
             cl.addLayout(r)
-        cl.addWidget(hairline())
-        self.note = label("Make sure your licence lets you send this imagery to TerraByte.",
-                          muted=True, name="basemapNote")
-        self.note.setStyleSheet(f"font-size:12px; color:{theme.TEXT_2};")
-        nr = hbox(spacing=8)
-        nr.addWidget(_svg("info-circle", 14, "#06b6d4", 1.6, top=2),
-                     0, Qt.AlignmentFlag.AlignTop)
-        nr.addWidget(self.note, 1)
-        cl.addLayout(nr)
         lay.addWidget(c)
         lay.addStretch(1)
         self.add_btn = ArrowButton("Add raster…")
         self.add_btn.setObjectName("addRasterButton")
         self.add_btn.clicked.connect(lambda: add_raster(ctx))
         self.pinned.addWidget(self.add_btn)
+        self.online_btn = button("Add online imagery…", name="addOnlineImageryButton")
+        self.online_btn.setIcon(QIcon(icons.pixmap("globe", 16, theme.TEXT_2)))
+        self.online_btn.clicked.connect(lambda: add_online_imagery(ctx))
+        self.pinned.addWidget(self.online_btn)
 
     def on_show(self, **kw):
         _connect_project(self.ctx)
@@ -545,7 +577,7 @@ class _ImageryPicker(Screen):
         wl = QHBoxLayout(wrap)
         wl.setContentsMargins(0, 0, 0, 0)
         wl.addWidget(self.combo)
-        left = _svg("image", 16, theme.TEXT_2)
+        left = self.picker_icon = _svg("image", 16, theme.TEXT_2)
         right = _svg("chevron-down", 16, theme.TEXT_2, 1.8)
         for ov in (left, right):
             ov.setParent(wrap)
@@ -565,13 +597,18 @@ class _ImageryPicker(Screen):
         cur = self.ctx.extras.get("layer_id")
         self.combo.blockSignals(True)
         self.combo.clear()
-        for layer in file_rasters():
-            self.combo.addItem(layer.name(), layer.id())
+        fill_imagery_combo(self.combo)
         i = self.combo.findData(cur)
         self.combo.setCurrentIndex(max(0, i))
         self.combo.blockSignals(False)
+        web = self.ctx.imagery is not None and self.ctx.imagery.is_web
+        self.picker_icon.setVisible(not web)
+        qss = self._combo_qss(False)
+        self.combo.setStyleSheet(qss.replace("0 36px 0 38px", "0 36px 0 12px") if web else qss)
 
     def _picked(self, _idx: int) -> None:
+        if not usable_layer(QgsProject.instance().mapLayer(self.combo.currentData() or "")):
+            return
         if self.ctx.extras.get("layer_id") != self.combo.currentData():
             self.ctx.area = None
         self.ctx.extras["layer_id"] = self.combo.currentData()
@@ -580,6 +617,8 @@ class _ImageryPicker(Screen):
 
     def pick_layer(self, layer_id: str) -> None:
         """Pick the raster with id ``layer_id`` in code, as a choice in the combo does ('Pick a file raster')."""
+        if not usable_layer(QgsProject.instance().mapLayer(layer_id)):
+            return
         if self.ctx.extras.get("layer_id") != layer_id:
             self.ctx.area = None
         self.ctx.extras["layer_id"] = layer_id
@@ -705,7 +744,6 @@ class _RunAtCombo(QComboBox):
         option.widget = view
         option.font = view.font()
         delegate = self.itemDelegate()
-
         content_width = max(delegate.row_width(option, self.model().index(row, 0)) for row in range(self.count()))
         width = max(popup.width(), content_width + popup.width() - view.viewport().width())
         available = self.screen().availableGeometry()
@@ -734,7 +772,15 @@ class ResolutionCard(QFrame):
             lay.addWidget(title)
         else:
             lay.addWidget(SectionHeading("Resolution"))
-        img = vbox(spacing=6)
+        self.image_fields = QWidget()
+        img = vbox(self.image_fields, spacing=6)
+        self.web_image = QWidget()
+        web_row = vbox(self.web_image, spacing=6)
+        web_row.addWidget(_caption("IMAGE", "webImageCaption"))
+        self.web_image_lb = label("", name="webImageValue")
+        web_row.addWidget(self.web_image_lb)
+        self.web_image.hide()
+        lay.addWidget(self.web_image)
         row, self.state_lb = _caption_row("Image resolution", "imageResCaption", "imageResState")
         self.state_lb.setVisible(not compact)
         img.addLayout(row)
@@ -794,11 +840,11 @@ class ResolutionCard(QFrame):
             img.addStretch(1)
             run.addStretch(1)
             fields = hbox(spacing=10)
-            fields.addLayout(img, 1)
+            fields.addWidget(self.image_fields, 1)
             fields.addLayout(run, 1)
             lay.addLayout(fields)
         else:
-            lay.addLayout(img)
+            lay.addWidget(self.image_fields)
             lay.addLayout(run)
         self.custom_w = QWidget()
         self.custom_w.setObjectName("customBlock")
@@ -816,6 +862,8 @@ class ResolutionCard(QFrame):
         lay.addWidget(self.custom_w)
         self.hint_w, self.hint_lb = _note_row("resolutionHint", hidden=False)
         lay.addWidget(self.hint_w)
+        self.web_note_w, self.web_note_lb = _note_row("webImageryNote")
+        lay.addWidget(self.web_note_w)
 
     _RUN_AT_TEXT = {"own": "", "0.6": "60 cm", "0.3": "30 cm", "custom": "Custom…"}
 
@@ -896,11 +944,20 @@ class ResolutionCard(QFrame):
         self._picked(i)
         return True
 
+    def set_web_run(self, run) -> None:
+        """Show the effective web resolution for the current view or rectangle."""
+        if self.choice is not None and self.choice.is_web:
+            self.web_note_lb.setText(self.choice.note(run))
+
     def refresh(self) -> None:
         ch = self.choice
         if ch is None:
             return
         im = ch.image_m()
+        self.image_fields.setVisible(not ch.is_web)
+        self.web_image.setVisible(ch.is_web)
+        if ch.is_web:
+            self.web_image_lb.setText(f"Online layer · {self.info.web.host}")
         self.state_lb.setText(ch.state_label())
         self.state_lb.setStyleSheet(f"font-size:12px; color:{theme.ACCENT if ch.edited else theme.TEXT_2};")
         unit = "m per pixel" if ch.unit == "m" else "cm per pixel"
@@ -911,7 +968,7 @@ class ResolutionCard(QFrame):
         problem = ch.image_problem()
         invalid = problem == res.IMAGE_MIN_TEXT
         self.image_in.set_border("invalid" if invalid else ("accent" if (ch.edited or not ch.file_m) else "normal"))
-        note = res.UNKNOWN_TEXT if problem == res.UNKNOWN_TEXT else ch.note()
+        note = "" if ch.is_web else res.UNKNOWN_TEXT if problem == res.UNKNOWN_TEXT else ch.note()
         self.note_lb.setText(note)
         self.note_w.setVisible(bool(note))
         self.error_lb.setText(res.IMAGE_MIN_TEXT if invalid else "")
@@ -920,7 +977,7 @@ class ResolutionCard(QFrame):
         self.file_w.setVisible(ch.edited)
         ch.settle_pick()
         self._fill_run_at(ch.run_at_keys())
-        self.run_at.setEnabled(im is not None)
+        self.run_at.setEnabled(ch.is_web or im is not None)
         model = self.run_at.model()
         for i in range(self.run_at.count()):
             key = self.run_at.itemData(i)
@@ -931,7 +988,7 @@ class ResolutionCard(QFrame):
                     text = f"Image · {res_label(im)}"
             elif key == "custom":
                 off = im is not None and ch.custom_off()
-                text, right, on = "Custom…", (res.FINER_OPTION if off else res.CUSTOM_RANGE), not off
+                text, right, on = ("Custom" if ch.is_web else "Custom…"), (res.FINER_OPTION if off else res.CUSTOM_RANGE), not off
             else:
                 off = im is not None and ch.finer(float(key))
                 text, right, on = item.text(), (res.FINER_OPTION if off else ""), not off
@@ -943,13 +1000,16 @@ class ResolutionCard(QFrame):
         idx = self.run_at.findData(ch.pick)
         if idx >= 0 and self.run_at.currentIndex() != idx:
             self.run_at.setCurrentIndex(idx)
-        custom = ch.pick == "custom" and im is not None
+        custom = ch.pick == "custom" and (ch.is_web or im is not None)
         self.custom_w.setVisible(custom)
         err = ch.custom_problem() if (custom and ch.custom_text.strip()) else ""
         self.custom_err.setText(err)
         self.custom_err_w.setVisible(bool(err))
         self.custom_in.set_border("invalid" if err and ch.custom_text.strip() else ("accent" if custom else "normal"))
         self.hint_lb.setText(ch.hint(getattr(self, "info", None)))
+        self.web_note_w.setVisible(ch.is_web)
+        if ch.is_web:
+            self.web_note_lb.setText(ch.note())
         if callable(self.on_change):
             self.on_change()
 
@@ -971,6 +1031,7 @@ class ExStart(_ImageryPicker):
         self.res_card = ResolutionCard(on_change=self._resolution_changed)
         self.res_card.hide()
         lay.addWidget(self.res_card)
+        self.terms_dialog = None
         self.status = self.res_card.hint_lb
         self.imagery_error = label("", danger=True, name="imageryError")
         self.imagery_error.hide()
@@ -981,6 +1042,7 @@ class ExStart(_ImageryPicker):
         self.start_btn.setObjectName("startButton")
         self.start_btn.clicked.connect(self.start)
         self.pinned.addWidget(self.start_btn)
+        ctx.iface.mapCanvas().extentsChanged.connect(self._view_changed)
 
     def on_show(self, **kw):
         _connect_project(self.ctx)
@@ -999,14 +1061,36 @@ class ExStart(_ImageryPicker):
 
     def _resolution_changed(self) -> None:
         ch = self.res_card.choice if self.ctx.imagery is not None else None
+        if ch is not None and ch.is_web:
+            self.res_card.set_web_run(res.run_imagery(self.ctx))
         ok = self.ctx.imagery is not None and ch is not None and ch.valid
         self.start_btn.setEnabled(ok)
         set_tip(self.start_btn, "" if ok or self.ctx.imagery is None else res.START_TIP)
+
+    def _view_changed(self) -> None:
+        if self.isVisible() and self.ctx.area is None and self.ctx.imagery is not None and self.ctx.imagery.is_web:
+            self.res_card.set_web_run(res.run_imagery(self.ctx))
 
     def start(self) -> None:
         if self.ctx.current_board != "EX-Start":
             return
         if self.ctx.imagery is not None and res.run_imagery(self.ctx) is not None:
+            info = self.ctx.imagery
+            if info.is_web and not webimagery.terms_confirmed(info.web.host):
+                from .web_terms import TermsDialog
+
+                if self.terms_dialog is not None and self.terms_dialog.isVisible():
+                    return
+                dialog = TermsDialog(info.web.host, self)
+                self.terms_dialog = dialog
+
+                def accepted():
+                    webimagery.confirm_terms(info.web.host)
+                    if self.ctx.current_board == "EX-Start" and self.ctx.imagery is info:
+                        self.start()
+                dialog.accepted.connect(accepted)
+                dialog.open()
+                return
             self.ctx.area = None
             self.ctx.go("EX-DrawArea")
 
@@ -1120,8 +1204,6 @@ class _RearmFilter(QObject):
                 except RuntimeError:
                     pass
         return False
-
-
 
 
 @registry.screen("EX-DrawArea")
@@ -1268,7 +1350,10 @@ class ExDrawArea(Screen):
             QTimer.singleShot(0, lambda: ctx.go("EX-Start"))
             return
         self.run_info = run_info
-        self.tool = DrawAreaTool(canvas, run_info, ctx.tiles_left, panel=getattr(ctx, "panel", None))
+        self.whole_btn.setVisible(not info.is_web)
+        self.zoom_btn.setVisible(not info.is_web)
+        web_area = (lambda geom: res.web_area(ctx, geom)) if info.is_web else None
+        self.tool = DrawAreaTool(canvas, run_info, ctx.tiles_left, panel=getattr(ctx, "panel", None), web_area=web_area)
         self._sig.connect(self.tool.changed, self.refresh)
         self._sig.connect(self.tool.drawn, self._drawn)
         self._sig.connect(self.tool.cancelled, self.exit_tool)
@@ -1282,7 +1367,7 @@ class ExDrawArea(Screen):
             self.tool.show_area(ctx.area)
         self.imagery_lb.setText(info.name)
         self.gsd_lb.setText(res_label(run_info.gsd_m).upper())
-        self.res_lb.setText(res.summary(run_info.gsd_m, run_info.image_gsd_m or run_info.gsd_m))
+        self.res_lb.setText(res.summary(run_info.gsd_m, run_info.image_gsd_m or run_info.gsd_m, is_web=info.is_web))
         if self._filter is None:
             self._filter = _RearmFilter(self)
             self.installEventFilter(self._filter)
@@ -1393,11 +1478,14 @@ class ExDrawArea(Screen):
         note = getattr(self, "_note", "")
         self.foot.setText(note if (note and not outside)
                           else outside_text(self.ctx.imagery.name if self.ctx.imagery is not None else ""))
-        self.foot.setVisible(outside or bool(note))
+        warning = t.area_warning if t is not None else ""
+        if warning:
+            self.foot.setText(warning)
+        self.foot.setVisible(outside or bool(note) or bool(warning))
         self.whole_btn.set_pressed(bool(t is not None and t.whole and self.pending is not None))
         self.whole_btn.setEnabled(t is not None)
-        self.next_btn.setEnabled(self.pending is not None)
-        self.redraw_btn.setEnabled(self.pending is not None or bool(t and t.area is not None))
+        self.next_btn.setEnabled(self.pending is not None and not warning)
+        self.redraw_btn.setEnabled(bool(warning) or self.pending is not None or bool(t and t.area is not None))
 
     def _drawn(self, geom: QgsGeometry) -> None:
         """A rectangle was released on the map."""
@@ -1425,7 +1513,7 @@ class ExDrawArea(Screen):
         it; Next goes on as usual (to the run check, or to the not-enough-tiles page)."""
         t = self.tool
         info = self.ctx.imagery
-        if t is None or info is None or self.ctx.current_board != "EX-DrawArea":
+        if t is None or info is None or info.is_web or self.ctx.current_board != "EX-DrawArea":
             self.refresh()
             return False
         from qgis.core import QgsRectangle
@@ -1458,7 +1546,7 @@ class ExDrawArea(Screen):
         and that figure is not fresh, the balance is read from the service first and the area is judged on the answer
         (Next waits for it; a fresh balance goes on at once)."""
         a = self.pending
-        if a is None or self.tool is None or self.ctx.current_board != "EX-DrawArea":
+        if a is None or self.tool is None or self.ctx.current_board != "EX-DrawArea" or self.tool.area_warning:
             return False
         self.ctx.area = a
         left = self.ctx.tiles_left()
@@ -1536,7 +1624,7 @@ class _SetupBase(Screen):
         from .map_tools import drawn_km2
 
         self.imagery_lb.setText(i.name)
-        self.res_lb.setText(res.area_summary(a))
+        self.res_lb.setText(res.area_summary(a, i))
         kind = "Whole image" if a.whole_image else "Drawn area"
         self.area_lb.setText(f"{kind} · {km2_label(drawn_km2(a))} · {area_tiles_label(a)}")
 
@@ -1966,6 +2054,9 @@ def wire_run(ctx, run: RunController) -> None:
         elif kind == "deleted":
             clear_overlay(c)
             c.go("EX-Failed", kind="deleted")
+        elif kind == "imagery_fetch":
+            clear_overlay(c)
+            c.go("EX-Failed", kind="imagery_fetch")
         elif kind == "no_imagery":
             let_go_of_run(c)
             c.area = None
@@ -2319,9 +2410,10 @@ class ExRunning(_RunScreen):
         c = card(name="phaseCard")
         cl = vbox(c, margins=(14, 14, 14, 14), spacing=8)
         cl.addWidget(SectionHeading("Extracting lines"))
+        self.p_fetch = _PhaseRow("Get imagery", "phaseFetch")
         self.p_up = _PhaseRow("Uploading imagery", "phaseUpload")
         self.p_ex = _PhaseRow("Extracting", "phaseExtract")
-        for p in (self.p_up, self.p_ex):
+        for p in (self.p_fetch, self.p_up, self.p_ex):
             cl.addWidget(p)
         self.bar = QProgressBar()
         self.bar.setObjectName("tilesProgress")
@@ -2398,6 +2490,12 @@ class ExRunning(_RunScreen):
             return
         self.source.refresh()
         st = run.state
+        fetching = run.fetching
+        self.p_fetch.setVisible(run.imagery.is_web)
+        self.p_fetch.set("now" if fetching else "done",
+                         f"Saving the imagery inside your area · {run.fetch_progress} %" if fetching else "")
+        if not fetching:
+            _put(self.p_fetch.status, "Done")
         sending = st == "uploading" or bool(getattr(run, "uploading", False))
         if getattr(run, "checking", False):
             up_detail = f"checking {count(run.checked)} of {tile_cost_label(run.check_total)}"
@@ -2405,7 +2503,7 @@ class ExRunning(_RunScreen):
             up_detail = f"{count(run.uploaded)} of {tile_cost_label(run.upload_total)} sent"
         else:
             up_detail = ""
-        self.p_up.set("now" if (st in ("idle", "uploading") or sending) else "done", up_detail)
+        self.p_up.set("waiting" if fetching else "now" if (st in ("idle", "uploading") or sending) else "done", up_detail)
         ex_state = "waiting" if st in ("idle", "uploading") else ("now" if st == "extracting" else "done")
         self.p_ex.set(ex_state, f"{count(run.tiles_done)} of {tile_cost_label(run.tiles_total)}" if ex_state != "waiting" else "")
         if self.bar.maximum() != max(1, run.tiles_total):
@@ -3212,6 +3310,11 @@ class ExFailed(_RunScreen):
         elif kind == "busy":
             self.heading.setText("TerraByte is busy right now")
             self.body.setText("Nothing was started and no tiles were used. Try again in a few minutes.")
+        elif kind == "imagery_fetch":
+            self.heading.setText("Couldn't get the imagery")
+            self.body.setText(getattr(run, "fetch_local_failure", "")
+                              or f"{run.imagery.web.host} didn't send the imagery inside your area. "
+                              "Check your connection, or try again later. No tiles were used.")
         else:
             self.heading.setText("Couldn't start the run")
             err = run.problem_error

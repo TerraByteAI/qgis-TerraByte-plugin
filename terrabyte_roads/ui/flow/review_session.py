@@ -1,7 +1,9 @@
-"""Manage the review layer, line filters, editing, boundary stitching and export in QGIS."""
+"""Manage the review layer for a run or an exported roads layer: line filters, editing, boundary stitching, export and
+saving back to the source."""
 from __future__ import annotations
 
 import json
+import math
 import time
 import weakref
 
@@ -9,12 +11,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsExpressionContextUtils, QgsFeature, QgsFillSymbol,
+from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCsException, QgsExpressionContextUtils, QgsFeature,
+                       QgsFeatureRequest, QgsField, QgsFillSymbol,
                        QgsGeometry, QgsInvertedPolygonRenderer, QgsMapLayer, QgsMarkerLineSymbolLayer,
                        QgsMarkerSymbol, QgsPointXY, QgsProject, QgsRectangle, QgsRuleBasedRenderer,
                        QgsSingleSymbolRenderer, QgsVectorLayer, QgsVectorSimplifyMethod)
 from qgis.gui import QgsRubberBand
-from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
+from qgis.PyQt.QtCore import QMetaType, QObject, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor
 
 from ...cloud.runref import RunRef
@@ -23,14 +26,23 @@ from ...core import paths as core_paths
 from ...core.numbers import counted
 from .. import theme
 from . import boundary_cleanup, crs_util, ground
+from .review_source import SOURCE_FID_FIELD, ReviewSource, is_exported_roads
 
 GROUP_NAME = "TerraByte review"
 DEBOUNCE_MS = 120
 MIN_LINE_M = export_mod.MIN_LINE_M
 FOREIGN_UNDO_S = 2.0
 DEFAULT_OFF = (6,)
+DRAW_LINE_COMMAND = "Draw line"
+EXTEND_LINE_COMMAND = "Extend line"
 DELETE_LINE_COMMAND = "Delete line"
+DELETE_SEGMENT_COMMAND = "Delete segment"
 CLEAN_BOUNDARIES_COMMAND = "Clean tile boundaries"
+MOVE_VERTEX_COMMAND = "Move vertex"
+MOVE_JUNCTION_COMMAND = "Move junction"
+DETACH_JUNCTION_COMMAND = "Detach from junction"
+POINT_COMMANDS = (MOVE_VERTEX_COMMAND, MOVE_JUNCTION_COMMAND, DETACH_JUNCTION_COMMAND)
+JUNCTION_TOLERANCE_M = 0.001
 TILE_SOURCES_FIELD = "tile_sources"
 
 
@@ -77,27 +89,52 @@ class ReviewSession(QObject):
     selection_changed = pyqtSignal(int)
     line_deleted = pyqtSignal(int)
     line_restored = pyqtSignal()
+    stitch_undone = pyqtSignal()
+    vertex_refused = pyqtSignal()
+    vertex_state_changed = pyqtSignal()
     closing = pyqtSignal()
     lost = pyqtSignal()
 
-    def __init__(self, ctx, result: Dict[str, Any], summary: Optional[Dict[str, Any]] = None):
+    @classmethod
+    def from_layer(cls, ctx, layer: QgsVectorLayer):
+        if not is_exported_roads(layer):
+            raise ValueError("Choose a roads layer with an integer class_id field.")
+        return cls(ctx, {}, source=ReviewSource(layer))
+
+    def __init__(self, ctx, result: Dict[str, Any], summary: Optional[Dict[str, Any]] = None, *, source=None):
         super().__init__()
         self.ctx = ctx
+        self.source = source or ReviewSource()
+        self.edit_mode = self.source.layer is not None
         self.result = result
         self.summary = dict(summary or {})
-        self.run_id = result.get("run_id") or self.summary.get("run_id") or ""
-        ref = RunRef.from_client_ref(result.get("client_ref"))
-        if ref is None:
-            raise ValueError("This run has no map reference (client_ref), so its lines can't be placed on the map.")
+        if self.edit_mode:
+            record = self.source.run_record or {}
+            self.run_id = record.get("run_id") or ""
+            try:
+                ref = RunRef.from_client_ref(record.get("client_ref"))
+            except (TypeError, ValueError):
+                ref = None
+        else:
+            self.run_id = result.get("run_id") or self.summary.get("run_id") or ""
+            ref = RunRef.from_client_ref(result.get("client_ref"))
+            if ref is None:
+                raise ValueError("This run has no map reference (client_ref), so its lines can't be placed on the map.")
+            self.source.run_record = {"client_ref": ref.to_client_ref(), "run_id": self.run_id}
+        self._run_crs = _crs(ref.crs) if ref else None
+        if self.edit_mode and self._run_crs is not None and not self._run_crs.isValid():
+            ref = self._run_crs = None
         self.ref = ref
-        self.crs = _crs(ref.crs)
-        self.gsd = float(ref.gsd_m or 0.5)
+        self.crs = self.source.layer.crs() if self.edit_mode else self._run_crs
+        self._run_to_layer = crs_util.transformer(self._run_crs, self.crs)
+        self._layer_to_run = crs_util.transformer(self.crs, self._run_crs)
+        self.gsd = float(ref.gsd_m or 0.5) if ref else 0.5
         result_summary = result.get("summary") or {}
         used = result_summary.get("tiles_used", self.summary.get("tiles_used"))
         self.tiles_used = int(used or 0)
-        self.n_tiles = ref.rows * ref.cols
+        self.n_tiles = ref.rows * ref.cols if ref else 0
         run = getattr(ctx, "run", None)
-        mine = run is not None and bool(self.run_id) and getattr(run, "run_id", None) == self.run_id
+        mine = not self.edit_mode and run is not None and bool(self.run_id) and getattr(run, "run_id", None) == self.run_id
         self.run_state = str(getattr(run, "state", "done")) if mine else "done"
         self.stopped = self.run_state in ("stopped", "failed")
         self.tiles_charged = int(run.tiles_charged) if mine else (self.tiles_used or self.n_tiles)
@@ -119,7 +156,7 @@ class ReviewSession(QObject):
         self._boundary_cached_view: Optional[Dict[int, Dict[str, Any]]] = None
         self._boundary_cached_source = None
         self.show_vertices = True
-        self.show_tile_grid = True
+        self.show_tile_grid = self.has_tile_grid
         self._display_active = True
         held = self.summary.get("tiles_held", result_summary.get("tiles_held"))
         self.tiles_held: Optional[int] = int(held) if isinstance(held, int) and not isinstance(held, bool) else None
@@ -127,22 +164,38 @@ class ReviewSession(QObject):
         self.tiles_inferred = self.tiles_used if used is not None else self.tiles_held
         if self.tiles_inferred is None and mine:
             self.tiles_inferred = getattr(run, "tiles_decoded", self.tiles_ran)
-        self.layer_name = default_layer_name()
-        self.class_on: Dict[int, bool] = {c: c not in DEFAULT_OFF for c in range(1, 8)}
+        self.layer_name = self.source.layer.name() if self.edit_mode else default_layer_name()
+        self.class_on: Dict[int, bool] = {c: self.edit_mode or c not in DEFAULT_OFF for c in range(1, 8)}
+        self._saved_class_on = dict(self.class_on)
         self.export_name = default_layer_name()
         self.export_name_edited = False
         self.export_format = "GeoPackage"
         self.export_add_to_map = True
         self.export_folder = str(export_mod.default_folder(QgsProject.instance().fileName()))
         self.export_folder_edited = False
+        self.last_draw_class: Optional[int] = None
         self._selected: Optional[int] = None
+        self._selected_segment: Optional[int] = None
         self._hover: Optional[int] = None
         self._bands: Dict[str, List[QgsRubberBand]] = {}
+        self._vertex_hover: Optional[int] = None
+        self._drag_geometry: Optional[QgsGeometry] = None
+        self._drag_geometries: Dict[int, QgsGeometry] = {}
+        self._detach_index: Optional[int] = None
+        self._drag_inside = True
+        self._snap_point: Optional[QgsPointXY] = None
+        self._vertex_area = self._vertex_area_engine = None
+        self._boundary_show_stitched = True
+        self._rolling_back_stitch = False
+        self._stack_index = 0
+        self._move_lines: Dict[int, int] = {}
+        self._move_selection: Optional[int] = None
         self._canvas_hooked = False
         self.step = "keep"
         self.handler = None
         self.closed = False
         self._dirty = True
+        self._unsaved_edits = False
         self._lines: Dict[int, Dict[str, Any]] = {}
         self.tool = None
         self.prev_tool = None
@@ -159,25 +212,34 @@ class ReviewSession(QObject):
         self._build_layers()
         self._line_simplification = self.layer.simplifyMethod()
         self._review_node.visibilityChanged.connect(self._sync_boundary_visibility)
-        self._boundary_node.visibilityChanged.connect(self._sync_boundary_visibility)
+        if self._boundary_node is not None:
+            self._boundary_node.visibilityChanged.connect(self._sync_boundary_visibility)
         self._layer_ids = [layer.id() for layer in list(self.layers.values()) + [self.layer]]
         self._watch_removal()
-        self._load_lines(self._clip_lines(result.get("lines") or []))
+        if self.edit_mode:
+            self._load_layer_lines()
+            self.source.remember_lines(self.lines.values())
+        else:
+            self._load_lines(self._clip_lines(result.get("lines") or []))
         self._begin_editing()
+        if self.edit_mode:
+            self.source.layer.editingStarted.connect(self._layer_changed)
+            self.source.layer.editingStopped.connect(self._layer_changed)
         self._apply_filters()
         self._hook_canvas()
+        self.source.set_visible(False)
 
     def _area_clip(self) -> Optional[QgsGeometry]:
         """The drawn area (inside the raster), widened by one pixel.  Lines can also come back over the black
         padding that fills the grid beyond the raster edge; everything outside this area is dropped."""
-        wkt = self.ref.area_wkt
+        wkt = self.ref.area_wkt if self.ref else ""
         if not wkt:
             return None
         g = QgsGeometry.fromWkt(wkt)
         if g.isNull() or g.isEmpty():
             return None
         self._area_exact = g
-        return g.buffer(abs(self.ref.pixel_size), 4)
+        return self._in_layer_crs(g.buffer(abs(self.ref.pixel_size), 4))
 
 
     def _clip_lines(self, lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -219,19 +281,32 @@ class ReviewSession(QObject):
         return out
 
     def to_map(self, pts) -> List[QgsPointXY]:
-        return [QgsPointXY(*self.ref.pixel_to_map(x, y)) for x, y in pts]
+        coords = (self.ref.pixel_to_map(x, y) for x, y in pts) if self.ref else pts
+        points = [QgsPointXY(x, y) for x, y in coords]
+        return [self._run_to_layer.transform(p) for p in points] if self._run_to_layer else points
 
     def to_px(self, pts) -> np.ndarray:
-        return np.array([self.ref.map_to_pixel(p.x(), p.y()) for p in pts], float)
+        coords = self._measurement_coords(pts)
+        return np.array([self.ref.map_to_pixel(x, y) for x, y in coords] if self.ref else coords, float)
 
     def px_len_m(self, px: np.ndarray) -> float:
         """True ground metres of a pixel path: measured on the ellipsoid for a geographic or Web Mercator run CRS
         (pixel sizes differ east-west and north-south there), planar in metres otherwise."""
-        pts = np.asarray(px, float)
-        if len(pts) < 2:
-            return 0.0
-        return ground.line_length_m([(p.x(), p.y()) for p in self.to_map(pts)], self.crs)
+        coords = (self.ref.pixel_to_map(x, y) for x, y in px) if self.ref else px
+        return ground.line_length_m(coords, self._run_crs or self.crs)
 
+    def _measurement_coords(self, points):
+        if self._layer_to_run:
+            points = (self._layer_to_run.transform(p) for p in points)
+        return [(p.x(), p.y()) for p in points]
+
+    def line_length_m(self, points) -> float:
+        return ground.line_length_m(self._measurement_coords(points), self._run_crs or self.crs)
+
+    def _in_layer_crs(self, geometry: QgsGeometry) -> QgsGeometry:
+        if self._run_to_layer:
+            geometry.transform(self._run_to_layer)
+        return geometry
 
     def _uri(self, geom: str, fields: str) -> str:
         return f"{geom}?crs={self.crs.authid() or self.crs.toWkt()}&{fields}"
@@ -264,23 +339,37 @@ class ReviewSession(QObject):
         fields = ("field=line_id:integer&field=class:string&field=class_id:integer&field=length_m:double"
                   f"&field={TILE_SOURCES_FIELD}:string")
         self.layer = QgsVectorLayer(self._uri("LineString", fields), self.layer_name + " (review)", "memory")
+        if self.edit_mode:
+            self.layer.dataProvider().addAttributes([QgsField(SOURCE_FID_FIELD, QMetaType.Type.LongLong)])
+            self.layer.updateFields()
         self.layer.setCustomProperty("terrabyte_roads/review", True)
         prj.addMapLayer(self.layer, False)
         root = prj.layerTreeRoot()
         self._review_node = root.insertLayer(0, self.layer)
-        comparison = QgsVectorLayer(self._uri("LineString", fields), "Road boundary comparison", "memory")
-        comparison.setReadOnly(True)
-        comparison.setCustomProperty("terrabyte_roads/review", True)
-        prj.addMapLayer(comparison, False)
-        self._boundary_node = root.insertLayer(1, comparison)
-        self._boundary_node.setItemVisibilityChecked(False)
-        self.layers["boundary_comparison"] = comparison
+        self._boundary_node = None
+        self._line_layers = [self.layer]
+        if not self.edit_mode:
+            comparison = QgsVectorLayer(self._uri("LineString", fields), "Road boundary comparison", "memory")
+            comparison.setReadOnly(True)
+            comparison.setCustomProperty("terrabyte_roads/review", True)
+            prj.addMapLayer(comparison, False)
+            self._boundary_node = root.insertLayer(1, comparison)
+            self._boundary_node.setItemVisibilityChecked(False)
+            self.layers["boundary_comparison"] = comparison
+            self._line_layers.append(comparison)
+        for layer in self._line_layers:
+            self._style_lines(layer)
+        self.area_geom = QgsGeometry()
+        if self.ref is None:
+            return
         self.group = root.insertGroup(0, GROUP_NAME)
-        area = QgsGeometry.fromWkt(self.ref.area_wkt) if self.ref.area_wkt else QgsGeometry()
-        if area.isNull() or area.isEmpty():
+        area = getattr(self, "_area_exact", None)
+        if area is None:
             x0, y0, _, _ = self.ref.tile_rect_map(self.ref.rows - 1, 0)
             _, _, x1, y1 = self.ref.tile_rect_map(0, self.ref.cols - 1)
             area = QgsGeometry.fromRect(QgsRectangle(x0, y0, x1, y1))
+        self._run_area = area
+        area = self._in_layer_crs(QgsGeometry(area))
         self.area_geom = area
         edge = QgsVectorLayer(self._uri("Polygon", "field=id:integer"), "Area edge", "memory")
         f = QgsFeature(edge.fields())
@@ -300,8 +389,6 @@ class ReviewSession(QObject):
             self.group.addLayer(lyr)
             lyr.setCustomProperty("terrabyte_roads/review", True)
         self.group.setCustomProperty("terrabyte_roads/review", True)
-        self._style_lines(self.layer)
-        self._style_lines(comparison)
 
     def _watch_removal(self) -> None:
         prj = QgsProject.instance()
@@ -321,7 +408,7 @@ class ReviewSession(QObject):
         return self.closed
 
     def _on_layers_removed(self, ids) -> None:
-        if self._ours_leaving() or not set(ids) & set(self._layer_ids):
+        if self._ours_leaving() or not set(ids) & {*self._layer_ids, self.source.layer_id}:
             return
         self._announce_lost()
 
@@ -343,16 +430,42 @@ class ReviewSession(QObject):
         QTimer.singleShot(0, lambda: None if self.closed else self.lost.emit())
 
     def _begin_editing(self) -> None:
-        self.layer.startEditing()
+        self._ensure_editing()
         for sig in (self.layer.attributeValueChanged, self.layer.featuresDeleted, self.layer.featureAdded,
                     self.layer.geometryChanged, self.layer.afterRollBack, self.layer.undoStack().indexChanged):
             sig.connect(self._mark_dirty)
             sig.connect(self._layer_changed)
         self.layer.undoStack().indexChanged.connect(self._stack_moved)
+        for sig in (self.layer.attributeValueChanged, self.layer.featuresDeleted, self.layer.featureAdded,
+                    self.layer.geometryChanged, self.layer.afterCommitChanges, self.layer.afterRollBack):
+            sig.connect(self._set_unsaved)
+        self.layer.editingStopped.connect(self._resume_editing)
+
+    def _set_unsaved(self, *_args) -> None:
+        if not self.closed:
+            self._unsaved_edits = True
+
+    def _resume_editing(self) -> None:
+        if not self.closed:
+            self._ensure_editing()
+
+    def _ensure_editing(self) -> bool:
+        return self.layer.isEditable() or self.layer.startEditing()
 
     def _stack_moved(self, *_a) -> None:
+        stack = self.layer.undoStack()
+        previous, self._stack_index = self._stack_index, stack.index()
         if not self._own_edit:
             self._foreign_undo_at = time.monotonic()
+        if self._stack_index < previous:
+            commands = [stack.command(i).text() for i in range(self._stack_index, min(previous, stack.count()))]
+            if CLEAN_BOUNDARIES_COMMAND in commands:
+                if not self._rolling_back_stitch:
+                    self._boundary_show_stitched = False
+                    self.stitch_undone.emit()
+            elif len(commands) == 1 and commands[0] in (*POINT_COMMANDS, DELETE_SEGMENT_COMMAND, EXTEND_LINE_COMMAND):
+                self._move_selection = self._move_lines.get(self._stack_index)
+                self._select_moved_line(self._move_selection)
 
     def undo_is_ours(self) -> bool:
         """True when nothing but the review moved its layer's undo stack in the last ``FOREIGN_UNDO_S`` seconds.  A
@@ -380,6 +493,9 @@ class ReviewSession(QObject):
                 me._check_selection()
                 me._refresh_bands()
                 me.changed.emit()
+                if me._move_selection is not None:
+                    line_id, me._move_selection = me._move_selection, None
+                    me._select_moved_line(line_id)
             except Exception:  # nosec B110
                 pass
         QTimer.singleShot(0, fire)
@@ -387,6 +503,9 @@ class ReviewSession(QObject):
     def _mark_dirty(self, *a) -> None:
         if self.closed:
             return
+        self._clear_segment()
+        if not self._own_edit:
+            self._cancel_drag()
         self._dirty = True
         self.clear_boundary_preview()
         self._deb.start()
@@ -457,8 +576,28 @@ class ReviewSession(QObject):
         self._next_id = max([int(line["id"]) for line in lines] + [0]) + 1
         self._dirty = True
 
+    def _load_layer_lines(self) -> None:
+        """Load the source layer's classified features as review lines; each gets its own edit ID and keeps its source
+        feature ID."""
+        features = []
+        for line_id, original in enumerate(self.source.loaded_features.values(), start=1):
+            geom = original.geometry()
+            if geom.isMultipart():
+                parts = geom.asGeometryCollection()
+                if len(parts) == 1:
+                    geom = parts[0]
+            length = sum(self.line_length_m(part) for part in _line_parts(geom))
+            cid = int(original["class_id"])
+            feature = QgsFeature(self.layer.fields())
+            feature.setGeometry(geom)
+            feature.setAttributes([line_id, theme.CLASS_NAMES[cid], cid, round(length, 2), "[]", original.id()])
+            features.append(feature)
+        self.layer.dataProvider().addFeatures(features)
+        self.layer.updateExtents(force=True)
+        self._next_id = len(features) + 1
+
     def _line_tiles(self, tiles) -> tuple[tuple[int, int], ...]:
-        if not isinstance(tiles, (list, tuple)):
+        if self.ref is None or not isinstance(tiles, (list, tuple)):
             return ()
         cells = set()
         for cell in tiles:
@@ -475,15 +614,23 @@ class ReviewSession(QObject):
             fresh = {}
             try:
                 for f in self.layer.getFeatures():
-                    lid = int(f["line_id"])
+                    try:
+                        lid, cid, length = int(f["line_id"]), int(f["class_id"]), float(f["length_m"])
+                    except (TypeError, ValueError):
+                        continue
+                    if cid not in theme.CLASS_NAMES or not math.isfinite(length):
+                        continue
                     g = QgsGeometry(f.geometry())
                     sources = f[TILE_SOURCES_FIELD]
                     try:
                         tiles = self._line_tiles(json.loads(sources)) if isinstance(sources, str) else ()
                     except json.JSONDecodeError:
                         tiles = ()
-                    fresh[lid] = {"fid": f.id(), "line_id": lid, "class_id": int(f["class_id"]),
-                                  "length_m": float(f["length_m"]), "geom": g, "bbox": g.boundingBox(), "tiles": tiles}
+                    fresh[lid] = {"fid": f.id(), "line_id": lid, "class_id": cid,
+                                  "length_m": length, "geom": g, "bbox": g.boundingBox(), "tiles": tiles}
+                    if self.edit_mode:
+                        source_fid = f[SOURCE_FID_FIELD]
+                        fresh[lid]["source_fid"] = source_fid if isinstance(source_fid, int) else None
             except RuntimeError:
                 self._announce_lost()
                 self._dirty = False
@@ -493,8 +640,10 @@ class ReviewSession(QObject):
         return self._lines
 
     def set_class_on(self, cid: int, on: bool) -> None:
+        self._clear_segment()
         self.class_on[int(cid)] = bool(on)
         self._boundary_edits = None
+        self._cancel_drag()
         self._check_selection()
         self.changed.emit()
         self._deb.start()
@@ -514,7 +663,7 @@ class ReviewSession(QObject):
         if self.closed:
             return
         try:
-            for layer in (self.layer, self.layers["boundary_comparison"]):
+            for layer in self._line_layers:
                 self._push_variables(layer)
                 layer.triggerRepaint()
         except RuntimeError:
@@ -525,6 +674,18 @@ class ReviewSession(QObject):
 
     def visible_lines(self) -> List[Dict[str, Any]]:
         return [line for line in self.lines.values() if self.visible(line)]
+
+    @property
+    def hidden_line_count(self) -> int:
+        return sum(not self.class_on[line["class_id"]] for line in self.lines.values())
+
+    @property
+    def kept_unclassified_count(self) -> int:
+        return self.source.kept_unclassified_count
+
+    @property
+    def has_tile_grid(self) -> bool:
+        return self.ref is not None
 
     def set_show_vertices(self, on: bool) -> None:
         if self.show_vertices != on:
@@ -545,6 +706,7 @@ class ReviewSession(QObject):
         if self._display_active != active:
             self._display_active = active
             if not active:
+                self._cancel_drag()
                 self.clear_boundary_preview()
             if self.show_vertices:
                 self._refresh_vertex_style()
@@ -557,7 +719,7 @@ class ReviewSession(QObject):
         simplify = QgsVectorSimplifyMethod(self._line_simplification)
         if self.show_vertices and self._display_active:
             simplify.setSimplifyHints(Qgis.VectorRenderingSimplificationFlag.NoSimplification)
-        for layer in (self.layer, self.layers["boundary_comparison"]):
+        for layer in self._line_layers:
             layer.setSimplifyMethod(simplify)
             self._style_lines(layer)
             layer.triggerRepaint()
@@ -579,14 +741,14 @@ class ReviewSession(QObject):
                 tile = QgsGeometry.fromRect(QgsRectangle(*self.ref.tile_rect_map(r, c)))
                 if engine is None or engine.intersects(tile.constGet()):
                     rects.append(tile)
-            self._tile_grid_geom = QgsGeometry.collectGeometry(rects)
+            self._tile_grid_geom = self._in_layer_crs(QgsGeometry.collectGeometry(rects))
         return self._tile_grid_geom
 
     def _refresh_tile_grid(self) -> None:
         if self.closed:
             return
         bands = self._bands.get("tile_grid")
-        if not (self.show_tile_grid and self._display_active):
+        if not (self.show_tile_grid and self._display_active and self.has_tile_grid):
             if bands:
                 bands[0].hide()
             return
@@ -635,12 +797,13 @@ class ReviewSession(QObject):
 
     @property
     def boundary_auto_gap_m(self) -> float:
-        return boundary_cleanup.auto_gap_m(self.ref)
+        return boundary_cleanup.auto_gap_m(self.ref) if not self.edit_mode else 0.0
 
     def preview_boundary_cleanup(self, max_gap_m: Optional[float] = None, show: bool = True) -> int:
         """Show the original or stitched lines and return the proposed join count."""
-        if self.closed or not self._display_active:
+        if self.closed or self.edit_mode or not self._display_active:
             return 0
+        self._boundary_show_stitched = show
         if self._boundary_edits is None or max_gap_m != self._boundary_gap_m:
             lines = []
             for ln in self.lines.values():
@@ -715,19 +878,29 @@ class ReviewSession(QObject):
         if self.closed or getattr(self, "_lost_sent", False):
             return
         visible = self._review_node.isVisible()
-        self._boundary_node.setItemVisibilityChecked(visible and self._boundary_view is not None)
+        if self._boundary_node is not None:
+            self._boundary_node.setItemVisibilityChecked(visible and self._boundary_view is not None)
         if not visible:
+            self._cancel_drag()
             self.deselect()
 
     def _set_boundary_view(self, view: Optional[Dict[int, Dict[str, Any]]]) -> None:
         if view is self._boundary_view:
             return
+        self._clear_segment()
+        selected = self.selected_line()
         self._boundary_view = view
         if self.closed or getattr(self, "_lost_sent", False):
             return
+        self._cancel_drag()
+        self.hover_vertex(None)
         self._sync_boundary_visibility()
         self._apply_filters()
-        self.deselect()
+        current = self.selected_line()
+        if selected is not None and current is not None and selected["geom"].equals(current["geom"]):
+            self._refresh_bands()
+        else:
+            self.deselect()
 
     def clear_boundary_preview(self) -> None:
         self._boundary_edits = None
@@ -755,16 +928,15 @@ class ReviewSession(QObject):
     def apply_boundary_cleanup(self) -> int:
         """Apply the current preview as one undoable edit and return the join count."""
         edits = self._boundary_edits
-        if self.closed or not edits:
+        if self.closed or not edits or not self._ensure_editing():
             return 0
+        selected_segment_line = self._selected if self._selected_segment is not None else None
         current = self.lines
         stitches = []
         length_field = self.layer.fields().indexFromName("length_m")
         tiles_field = self.layer.fields().indexFromName(TILE_SOURCES_FIELD)
         class_field = self.layer.fields().indexFromName("class")
         class_id_field = self.layer.fields().indexFromName("class_id")
-        if not self.layer.isEditable() and not self.layer.startEditing():
-            return 0
         self._own_edit = True
         self.layer.beginEditCommand(CLEAN_BOUNDARIES_COMMAND)
         applied = False
@@ -788,11 +960,13 @@ class ReviewSession(QObject):
                 if joined and not self.layer.deleteFeatures([current[i]["fid"] for i in joined]):
                     return 0
             applied = True
+        except RuntimeError:
+            return 0
         finally:
             if applied:
                 self.layer.endEditCommand()
             else:
-                self.layer.destroyEditCommand()
+                self._rollback_boundary_cleanup(edit_open=True)
             self._own_edit = False
         self.clear_boundary_preview()
         for lid, signature, originals in stitches:
@@ -800,34 +974,742 @@ class ReviewSession(QObject):
         self._dirty = True
         self.deselect()
         self.changed.emit()
+        if selected_segment_line is not None:
+            self._select_moved_line(selected_segment_line)
         return sum(edit.joins for edit in edits)
 
     def can_undo_boundary_cleanup(self) -> bool:
         return self.layer.undoStack().undoText() == CLEAN_BOUNDARIES_COMMAND
 
-    def delete_line(self, line_id: Optional[int] = None) -> bool:
-        if line_id is None:
-            if not self.can_delete_selected_line():
-                return False
-            line_id = self._selected
-        ln = self.lines.get(line_id) if line_id is not None else None
-        if ln is None:
-            return False
-        if not self.layer.isEditable():
-            self.layer.startEditing()
-        self._own_edit = True
+    def _rollback_boundary_cleanup(self, *, edit_open=False) -> None:
+        stack = self.layer.undoStack()
+        own_edit = self._own_edit
+        self._own_edit = self._rolling_back_stitch = True
         try:
-            self.layer.beginEditCommand(DELETE_LINE_COMMAND)
-            ok = self.layer.deleteFeature(ln["fid"])
+            if edit_open:
+                self.layer.destroyEditCommand()
+            else:
+                stack.undo()
+                stack.command(stack.index()).setObsolete(True)
+                stack.redo()
+        finally:
+            self._rolling_back_stitch = False
+            self._own_edit = own_edit
+        self.preview_boundary_cleanup(self._boundary_gap_m, show=self._boundary_show_stitched)
+        self.changed.emit()
+
+    def canvas_point(self, point: QgsPointXY) -> QgsPointXY:
+        return crs_util.from_canvas_point(self.canvas(), point, self.crs)
+
+    @staticmethod
+    def _layer_hit_box(canvas_pt, tolerance, transform):
+        """Broad filter in layer units. The final distance is measured in canvas units."""
+        point, span = canvas_pt, tolerance
+        if transform is not None:
+            reverse = Qgis.TransformDirection.Reverse
+            point = transform.transform(canvas_pt, reverse)
+            corners = (QgsPointXY(canvas_pt.x() + dx, canvas_pt.y() + dy)
+                       for dx in (-tolerance, tolerance) for dy in (-tolerance, tolerance))
+            span = max(point.distance(transform.transform(corner, reverse)) for corner in corners)
+        box = QgsRectangle(point, point)
+        box.grow(span)
+        return box
+
+    @staticmethod
+    def _closest_on_segment(point, first, last):
+        return point.sqrDistToSegment(first.x(), first.y(), last.x(), last.y(), 0)
+
+    def _editable_vertices(self, line_id):
+        line = self._displayed_lines().get(line_id)
+        if line is None or not self.visible(line) or line["geom"].isMultipart():
+            return None
+        if line.get("comparison") and not self._boundary_show_stitched:
+            return None
+        return line["geom"].asPolyline()
+
+    def vertex_at(self, canvas_pt: QgsPointXY, px: int = 10) -> Optional[int]:
+        points = self._editable_vertices(self._selected)
+        if not points or not self._display_active or not self._review_node.isVisible():
+            return None
+        try:
+            cv = self.canvas()
+            shown = crs_util.to_canvas_points(cv, points, self.crs)
+            index = min(range(len(shown)), key=lambda i: canvas_pt.distance(shown[i]))
+            neighbours = [i for i in (index - 1, index + 1) if 0 <= i < len(shown)]
+            if self._closed_line(points) and index in (0, len(points) - 1):
+                neighbours = [1, len(points) - 2]
+            scale = cv.mapUnitsPerPixel()
+            shortest = min(shown[index].distance(shown[i]) / scale for i in neighbours)
+            radius = max(4, min(px, shortest / 3))
+            return index if canvas_pt.distance(shown[index]) / scale <= radius else None
+        except Exception:
+            return None
+
+    def _same_junction_point(self, first, second):
+        distance = (ground.line_length_m([(first.x(), first.y()), (second.x(), second.y())], self.crs)
+                    if self.crs.isGeographic() else first.distance(second) * ground.unit_factor(self.crs))
+        return distance <= JUNCTION_TOLERANCE_M
+
+    def _closed_line(self, points):
+        return len(points) >= 2 and self._same_junction_point(points[0], points[-1])
+
+    def _junction_at(self, point, lines):
+        factor = ground.unit_factor(self.crs)
+        geographic = self.crs.isGeographic()
+        if geographic:
+            sizes = ground.ground_pixel_size_m(self.crs, point.x(), point.y(), 1e-5)
+            tolerance = JUNCTION_TOLERANCE_M * 1e-5 / min(sizes)
+        else:
+            tolerance = JUNCTION_TOLERANCE_M / factor
+        members = {}
+        for lid, line in lines.items():
+            if not self.visible(line) or line["geom"].isMultipart():
+                continue
+            if line.get("comparison") and not self._boundary_show_stitched:
+                continue
+            box = QgsRectangle(line["bbox"])
+            box.grow(tolerance)
+            if not box.contains(point):
+                continue
+            points = line["geom"].asPolyline()
+            indices = [i for i, vertex in enumerate(points) if self._same_junction_point(point, vertex)]
+            if indices:
+                if self._closed_line(points) and (0 in indices or len(points) - 1 in indices):
+                    indices = sorted(set(indices) | {0, len(points) - 1})
+                members[lid] = indices
+        return members
+
+    def junction_vertices(self, line_id, index):
+        """Editable, displayed vertices coincident with this handle (near misses are separate)."""
+        points = self._editable_vertices(line_id)
+        if points is None or index is None or not 0 <= index < len(points):
+            return {}
+        members = self._junction_at(points[index], self._displayed_lines())
+        if len(members) > 1 or (self._closed_line(points) and index in (0, len(points) - 1)):
+            return members
+        return {line_id: [index]}
+
+    def junction_count(self) -> int:
+        return len(self.junction_vertices(self._selected, self._vertex_hover))
+
+    @property
+    def detach_index(self) -> Optional[int]:
+        return self._detach_index
+
+    def show_detach(self, index) -> None:
+        if len(self.junction_vertices(self._selected, index)) > 1:
+            self._detach_index = index
+            self.vertex_state_changed.emit()
+
+    def hide_detach(self) -> None:
+        if self._detach_index is not None:
+            self._detach_index = None
+            self.vertex_state_changed.emit()
+
+    def detach_anchor_canvas_px(self):
+        points = self._editable_vertices(self._selected)
+        if points is None or self._detach_index is None or self._detach_index >= len(points):
+            return None
+        cv = self.canvas()
+        point = crs_util.to_canvas_point(cv, points[self._detach_index], self.crs)
+        pixel = cv.getCoordinateTransform().transform(point)
+        return int(pixel.x()), int(pixel.y())
+
+    def snap_target(self, canvas_pt: QgsPointXY, line_id: int, px: int = 10,
+                    index: Optional[int] = None, *, placed=(), details=False):
+        cv = self.canvas()
+        tolerance = cv.mapUnitsPerPixel() * px
+        transform = crs_util.to_canvas_transform(cv, self.crs)
+        try:
+            hit_box = self._layer_hit_box(canvas_pt, tolerance, transform)
+        except QgsCsException:
+            return None
+        vertex, segment = None, None
+        vertex_distance, segment_distance2 = tolerance, tolerance ** 2
+        members = self.junction_vertices(line_id, index)
+        targets = self.displayed_lines()
+        if placed:
+            geometry = QgsGeometry.fromPolylineXY(list(placed))
+            targets.append({"line_id": None, "geom": geometry, "bbox": geometry.boundingBox()})
+            members[None] = [len(placed) - 1]
+        for line in targets:
+            if not hit_box.intersects(line["bbox"]):
+                continue
+            moving = set(members.get(line["line_id"], ()))
+            offset = 0
+            for points in _line_parts(line["geom"]):
+                try:
+                    shown = points if transform is None else [transform.transform(point) for point in points]
+                except QgsCsException:
+                    offset += len(points)
+                    continue
+                for i, candidate in enumerate(shown):
+                    if offset + i not in moving:
+                        distance = canvas_pt.distance(candidate)
+                        if distance <= vertex_distance:
+                            vertex = (points[i], {"line_id": line["line_id"], "index": offset + i, "kind": "vertex"})
+                            vertex_distance = distance
+                    if line["line_id"] is None or i == 0 or offset + i - 1 in moving or offset + i in moving:
+                        continue
+                    previous = shown[i - 1]
+                    distance2, nearest = self._closest_on_segment(canvas_pt, previous, candidate)
+                    if 0 <= distance2 <= segment_distance2:
+                        if transform is not None:
+                            start, end = points[i - 1], points[i]
+                            span = previous.distance(candidate)
+                            fraction = previous.distance(nearest) / span if span else 0
+                            nearest = QgsPointXY(start.x() + fraction * (end.x() - start.x()),
+                                                 start.y() + fraction * (end.y() - start.y()))
+                        segment = (nearest, {"line_id": line["line_id"], "index": offset + i - 1, "kind": "segment"})
+                        segment_distance2 = distance2
+                offset += len(points)
+        target = vertex if vertex is not None else segment
+        return target if details or target is None else target[0]
+
+    def neighbor_target(self, canvas_pt, line_id, index, px=10) -> Optional[QgsPointXY]:
+        """Make a drop onto a neighbouring handle exact despite screen-pixel rounding."""
+        points = self._editable_vertices(line_id)
+        if not points:
+            return None
+        moving = self.junction_vertices(line_id, index).get(line_id, ())
+        neighbours = [points[i] for i in (index - 1, index + 1) if 0 <= i < len(points) and i not in moving]
+        if not neighbours:
+            return None
+        cv = self.canvas()
+        shown = crs_util.to_canvas_points(cv, neighbours, self.crs)
+        best = min(range(len(shown)), key=lambda i: canvas_pt.distance(shown[i]))
+        return neighbours[best] if canvas_pt.distance(shown[best]) <= cv.mapUnitsPerPixel() * px else None
+
+    def _moved_geometry(self, line_id, index, point):
+        points = self._editable_vertices(line_id)
+        if points is None or not 0 <= index < len(points):
+            return None
+        return self._move_points(points, [index], point)
+
+    def _move_points(self, points, indices, point):
+        closed = self._closed_line(points)
+        if closed:
+            indices = {0 if i == len(points) - 1 else i for i in indices}
+            points = points[:-1]
+        for index in indices:
+            points[index] = QgsPointXY(point)
+        for index in sorted(indices, reverse=True):
+            neighbours = ((index - 1) % len(points), (index + 1) % len(points)) if closed else (index - 1, index + 1)
+            if any(points[index] == points[i] for i in neighbours if 0 <= i < len(points)):
+                del points[index]
+        if closed:
+            if len(points) < 3:
+                return None
+            if 0 in indices and point in points:
+                start = points.index(point)
+                points = points[start:] + points[:start]
+            points.append(QgsPointXY(points[0]))
+        minimum = 4 if self._closed_line(points) else 2
+        return QgsGeometry.fromPolylineXY(points) if len(points) >= minimum else None
+
+    def _inside_vertex_area(self, geometry) -> bool:
+        if geometry is None or self.ref is None:
+            return geometry is not None
+        if self._vertex_area_engine is None:
+            self._vertex_area = (self._clip if self._clip is not None
+                                 else self._in_layer_crs(self._run_area.buffer(abs(self.ref.pixel_size), 4)))
+            self._vertex_area_engine = QgsGeometry.createGeometryEngine(self._vertex_area.constGet())
+            self._vertex_area_engine.prepareGeometry()
+        return self._vertex_area_engine.contains(geometry.constGet())
+
+    def drag_preview(self, line_id: int, index: int, point: QgsPointXY) -> bool:
+        members = self.junction_vertices(line_id, index)
+        if not members:
+            return False
+        self.hide_detach()
+        self._drag_geometries = {}
+        for lid, indices in members.items():
+            points = self._editable_vertices(lid)
+            geometry = self._move_points(points, indices, point)
+            if geometry is None:
+                points = self._editable_vertices(lid)
+                for i in indices:
+                    points[i] = QgsPointXY(point)
+                geometry = QgsGeometry.fromPolylineXY(points)
+            self._drag_geometries[lid] = geometry
+        self._drag_geometry = self._drag_geometries[line_id]
+        self._drag_inside = all(self._inside_vertex_area(g) for g in self._drag_geometries.values())
+        self._refresh_bands()
+        return self._drag_inside
+
+    def hover_vertex(self, index: Optional[int]) -> None:
+        if index != self._vertex_hover:
+            self._vertex_hover = index
+            self._refresh_bands()
+            self.vertex_state_changed.emit()
+
+    def set_snap_point(self, point: Optional[QgsPointXY]) -> None:
+        self._snap_point = point
+
+    def clear_drag_preview(self) -> None:
+        self._drag_geometry, self._snap_point, self._vertex_hover = None, None, None
+        self._drag_geometries = {}
+        self._drag_inside = True
+        self._refresh_bands()
+        self.vertex_state_changed.emit()
+
+    def _cancel_drag(self) -> None:
+        self.hide_detach()
+        if self.tool is not None:
+            self.tool.cancel_drag()
+            self.tool.cancel_drawing()
+
+    def vertex_drop_refused(self) -> None:
+        self.vertex_refused.emit()
+
+    def move_vertex(self, line_id: int, index: int, point: QgsPointXY) -> bool:
+        if self.closed:
+            return False
+        members = self.junction_vertices(line_id, index)
+        command = MOVE_JUNCTION_COMMAND if len(members) > 1 else MOVE_VERTEX_COMMAND
+        return self._edit_vertex(line_id, index, point, members, command)
+
+    def detach_vertex(self, line_id: int, index: int) -> bool:
+        """Pull one handle inward along its end segment or the inside bisector of its bend."""
+        if self.closed or len(self.junction_vertices(line_id, index)) < 2:
+            return False
+        points = self._editable_vertices(line_id)
+        cv = self.canvas()
+        indices = [index]
+        if self._closed_line(points) and index in (0, len(points) - 1):
+            indices = [0, len(points) - 1]
+            neighbours = [points[-2], points[1]]
+        else:
+            neighbours = [points[i] for i in (index - 1, index + 1) if 0 <= i < len(points)]
+        origin, *neighbours = crs_util.to_canvas_points(cv, [points[index], *neighbours], self.crs)
+        distance = cv.mapUnitsPerPixel() * 3
+        vectors = [(p.x() - origin.x(), p.y() - origin.y()) for p in neighbours]
+        lengths = [math.hypot(x, y) for x, y in vectors]
+        if any(length == 0 for length in lengths):
+            return False
+        units = [(x / length, y / length) for (x, y), length in zip(vectors, lengths)]
+        if len(units) == 1:
+            dx, dy = units[0]
+            distance = min(distance, lengths[0] / 2)
+        else:
+            dx, dy = units[0][0] + units[1][0], units[0][1] + units[1][1]
+            norm = math.hypot(dx, dy)
+            if norm < 1e-12:
+                dx, dy = -units[1][1], units[1][0]
+            else:
+                dx, dy = dx / norm, dy / norm
+        point = self.canvas_point(QgsPointXY(origin.x() + dx * distance, origin.y() + dy * distance))
+        return self._edit_vertex(line_id, index, point, {line_id: indices}, DETACH_JUNCTION_COMMAND)
+
+    def _vertex_edits(self, members, point, lines):
+        edits = {}
+        for lid, indices in members.items():
+            geometry = self._move_points(lines[lid]["geom"].asPolyline(), indices, point)
+            if geometry is None:
+                return None
+            if not self._inside_vertex_area(geometry):
+                self.vertex_drop_refused()
+                return None
+            length = self.line_length_m(geometry.asPolyline())
+            if not math.isfinite(length) or length < MIN_LINE_M:
+                return None
+            edits[lid] = geometry, round(length, 2)
+        return edits
+
+    def _edit_vertex(self, line_id, index, point, members, command) -> bool:
+        """Move a vertex or junction.  Every line is validated before previewed joins are applied or any part of the
+        move is written."""
+        if self.closed or not members:
+            return False
+        self.hide_detach()
+        displayed = self._displayed_lines()
+        origin = displayed[line_id]["geom"].asPolyline()[index]
+        edits = self._vertex_edits(members, point, displayed)
+        if not edits or all(g.asWkb() == displayed[lid]["geom"].asWkb() for lid, (g, _) in edits.items()):
+            return False
+        if not self._ensure_editing():
+            return False
+        preview = any(displayed[lid].get("comparison") for lid in members)
+        if preview:
+            for join in self._boundary_edits or ():
+                if line_id in join.line_ids:
+                    line_id = join.line_ids[0]
+                    break
+            if not self.apply_boundary_cleanup():
+                return False
+            members = self._junction_at(origin, self.lines)
+            if line_id not in members:
+                self._rollback_boundary_cleanup()
+                return False
+            if command != MOVE_JUNCTION_COMMAND:
+                members = {line_id: members[line_id]}
+            edits = self._vertex_edits(members, point, self.lines)
+            if not edits:
+                self._rollback_boundary_cleanup()
+                return False
+        current = self.lines
+        originals = {lid: self._original_boundary_parts(current[lid], current) for lid in edits}
+        command_index = self.layer.undoStack().index()
+        self._own_edit = True
+        self.layer.beginEditCommand(command)
+        ok = False
+        try:
+            length_field = self.layer.fields().indexFromName("length_m")
+            for lid, (geometry, length) in edits.items():
+                fid = current[lid]["fid"]
+                if not (self.layer.changeGeometry(fid, geometry)
+                        and self.layer.changeAttributeValue(fid, length_field, length)):
+                    return False
+            ok = True
+        except RuntimeError:
+            return False
+        finally:
             if ok:
                 self.layer.endEditCommand()
             else:
                 self.layer.destroyEditCommand()
+                if preview:
+                    self._rollback_boundary_cleanup()
+            self._own_edit = False
+        self._move_lines = {i: lid for i, lid in self._move_lines.items() if i < command_index}
+        self._move_lines[command_index] = line_id
+        self._dirty = True
+        for lid, parts in originals.items():
+            if parts:
+                self._boundary_originals[lid][self._boundary_signature(self.lines[lid])] = parts
+        self._move_selection = line_id
+        self.clear_drag_preview()
+        self.changed.emit()
+        self._select_moved_line(line_id)
+        return True
+
+    def _select_moved_line(self, line_id) -> None:
+        """Select the moved line.  A moved endpoint can create a new preview join whose surviving id belongs to the
+        other line."""
+        if line_id not in self._displayed_lines() and self._boundary_show_stitched:
+            for edit in self._boundary_edits or ():
+                if line_id in edit.line_ids:
+                    line_id = edit.line_ids[0]
+                    break
+        self.select_line(line_id)
+
+    def _next_line_id(self) -> int:
+        request = QgsFeatureRequest().setFlags(Qgis.FeatureRequestFlag.NoGeometry)
+        request.setSubsetOfAttributes(["line_id"], self.layer.fields())
+        next_id = self._next_id
+        for feature in self.layer.getFeatures(request):
+            try:
+                next_id = max(next_id, int(feature["line_id"]) + 1)
+            except (TypeError, ValueError):
+                pass
+        return next_id
+
+    def draw_target(self, canvas_pt, points, free=False):
+        target = None if free else self.snap_target(canvas_pt, None, placed=points, details=True)
+        return target if target is not None else (self.canvas_point(canvas_pt), None)
+
+    def can_place_draw_point(self, point) -> bool:
+        if not self._inside_vertex_area(QgsGeometry.fromPointXY(point)):
+            self.vertex_drop_refused()
+            return False
+        return True
+
+    def draw_extension(self, point, snap):
+        if snap is None or snap["kind"] != "vertex" or snap["line_id"] is None:
+            return None
+        lines = self._displayed_lines()
+        ends = {}
+        for lid, indices in self._junction_at(point, lines).items():
+            points = lines[lid]["geom"].asPolyline()
+            if not self._closed_line(points):
+                if 0 in indices:
+                    ends[lid] = True
+                elif len(points) - 1 in indices:
+                    ends[lid] = False
+        lid = self._selected if self._selected in ends else next(iter(ends), None) if len(ends) == 1 else None
+        return (lid, ends[lid]) if lid is not None else None
+
+    def draw_preview(self, points, cursor, class_id, snapped=None):
+        path = list(points)
+        if cursor is not None:
+            path.append(cursor)
+        bands = self._bands.get("draw")
+        band = bands[0] if bands else self._band("draw", 3, QColor(theme.class_colour(class_id)))
+        band.setColor(QColor(theme.class_colour(class_id)))
+        if len(path) >= 2:
+            band.setToGeometry(QgsGeometry.fromPolylineXY(path), self.crs)
+            band.show()
+        else:
+            band.hide()
+        markers = self._bands.get("draw_points")
+        if not markers:
+            marker = QgsRubberBand(self.canvas(), Qgis.GeometryType.Point)
+            marker.setIcon(QgsRubberBand.IconType.ICON_CIRCLE)
+            marker.setIconSize(6)
+            marker.setStrokeColor(QColor(theme.LINE_CASING))
+            marker.setWidth(1)
+            self._bands["draw_points"] = markers = [marker]
+        marker = markers[0]
+        marker.setFillColor(QColor(theme.class_colour(class_id)))
+        if points:
+            marker.setToGeometry(QgsGeometry.fromMultiPointXY(list(points)), self.crs)
+            marker.show()
+        else:
+            marker.hide()
+        self._snap_point = snapped
+        self._refresh_vertex_target()
+
+    def clear_draw_preview(self):
+        for key in ("draw", "draw_points"):
+            for band in self._bands.get(key, ()):
+                band.hide()
+        self._snap_point = None
+        self._refresh_vertex_target()
+
+    def _drawing_edits(self, points, extension, snaps, lines):
+        """Build and validate the complete edit, including both end junctions, before writing anything."""
+        lid = extension[0] if extension else None
+        path = list(points)
+        if extension:
+            line = lines.get(lid)
+            if line is None or not self.visible(line) or (line.get("comparison") and not self._boundary_show_stitched):
+                return None
+            old = line["geom"].asPolyline()
+            if not old or self._closed_line(old):
+                return None
+            if not self._same_junction_point(points[0], old[0 if extension[1] else -1]):
+                return None
+            path = list(reversed(points[1:])) + old if extension[1] else old + points[1:]
+        geometries = {lid: QgsGeometry.fromPolylineXY(path)}
+        for point, snap in ((points[0], snaps[0]), (points[-1], snaps[-1])):
+            if snap is None or snap["kind"] != "segment":
+                continue
+            target_id = snap["line_id"]
+            line = lines.get(target_id)
+            if line is None or line["geom"].isMultipart():
+                continue
+            if line.get("comparison") and not self._boundary_show_stitched:
+                continue
+            geometry = geometries.get(target_id, QgsGeometry(line["geom"]))
+            vertices = geometry.asPolyline()
+            if any(self._same_junction_point(point, p) for p in vertices):
+                continue
+            distance, nearest, after, _ = geometry.closestSegmentWithContext(point)
+            if distance < 0 or not self._same_junction_point(point, nearest):
+                return None
+            vertices.insert(after, QgsPointXY(point))
+            geometries[target_id] = QgsGeometry.fromPolylineXY(vertices)
+        edits = {}
+        for target_id, geometry in geometries.items():
+            if geometry.isNull() or not geometry.isGeosValid():
+                return None
+            if not self._inside_vertex_area(geometry):
+                self.vertex_drop_refused()
+                return None
+            length = self.line_length_m(geometry.asPolyline())
+            if not math.isfinite(length) or length < MIN_LINE_M:
+                return None
+            edits[target_id] = geometry, round(length, 2)
+        return edits
+
+    def finish_drawing(self, points, class_id, extension=None, snaps=None) -> bool:
+        if self.closed or not self.class_on.get(class_id, False) or len(points) < 2:
+            return False
+        if self.line_length_m(points) < MIN_LINE_M:
+            return False
+        snaps = list(snaps) if snaps is not None else [None] * len(points)
+        displayed = self._displayed_lines()
+        edits = self._drawing_edits(points, extension, snaps, displayed)
+        if not edits or not self._ensure_editing():
+            return False
+        preview = any(displayed[lid].get("comparison") for lid in edits if lid is not None)
+        if preview:
+            ids = {lid: join.line_ids[0] for join in self._boundary_edits or () for lid in join.line_ids}
+            if not self.apply_boundary_cleanup():
+                return False
+            if extension:
+                extension = (ids.get(extension[0], extension[0]), extension[1])
+            snaps = [dict(snap, line_id=ids.get(snap["line_id"], snap["line_id"])) if snap else None
+                     for snap in snaps]
+            edits = self._drawing_edits(points, extension, snaps, self.lines)
+            if not edits:
+                self._rollback_boundary_cleanup()
+                return False
+        current = self.lines
+        originals = {lid: self._original_boundary_parts(current[lid], current)
+                     for lid in edits if lid is not None}
+        line_id = extension[0] if extension else self._next_line_id()
+        command_index = self.layer.undoStack().index()
+        self._own_edit = True
+        self.layer.beginEditCommand(EXTEND_LINE_COMMAND if extension else DRAW_LINE_COMMAND)
+        ok = False
+        try:
+            length_field = self.layer.fields().indexFromName("length_m")
+            for lid, (geometry, length) in edits.items():
+                if lid is None:
+                    feature = QgsFeature(self.layer.fields())
+                    attrs = [line_id, theme.CLASS_NAMES[class_id], class_id, length, "[]"]
+                    if self.edit_mode:
+                        attrs.append(None)
+                    feature.setAttributes(attrs)
+                    feature.setGeometry(geometry)
+                    if not self.layer.addFeature(feature):
+                        return False
+                else:
+                    fid = current[lid]["fid"]
+                    if not (self.layer.changeGeometry(fid, geometry)
+                            and self.layer.changeAttributeValue(fid, length_field, length)):
+                        return False
+            ok = True
+        except RuntimeError:
+            return False
         finally:
+            if ok:
+                self.layer.endEditCommand()
+            else:
+                self.layer.destroyEditCommand()
+                if preview:
+                    self._rollback_boundary_cleanup()
+            self._own_edit = False
+        if not extension:
+            self._next_id = line_id + 1
+            self.last_draw_class = class_id
+        self._move_lines = {i: lid for i, lid in self._move_lines.items() if i < command_index}
+        self._move_lines[command_index] = line_id
+        self._dirty = True
+        for lid, parts in originals.items():
+            if parts:
+                self._boundary_originals[lid][self._boundary_signature(self.lines[lid])] = parts
+        self._move_selection = line_id
+        self.changed.emit()
+        self._select_moved_line(line_id)
+        return True
+
+    def delete_segment(self) -> bool:
+        line_id, index = self._selected, self._selected_segment
+        if self.closed or index is None or not self.can_delete_selected_line():
+            return False
+        points = self._editable_vertices(line_id) or []
+        if len(points) < 3 or index + 1 >= len(points):
+            return False
+        pieces = self._segment_remainder(points, index)
+        remaining = []
+        for piece in pieces:
+            if len(piece) < 2:
+                continue
+            geometry = QgsGeometry.fromPolylineXY(piece)
+            length = self.line_length_m(piece)
+            if not math.isfinite(length):
+                return False
+            if length < MIN_LINE_M:
+                continue
+            if geometry.isNull() or not geometry.isGeosValid():
+                return False
+            remaining.append((geometry, round(length, 2)))
+
+        if not self._ensure_editing():
+            return False
+        preview = self.selected_line().get("comparison", False)
+        if preview and not self.apply_boundary_cleanup():
+            return False
+        current = self.lines
+        line = current.get(line_id)
+        if line is None:
+            if preview:
+                self._rollback_boundary_cleanup()
+            return False
+        original = self.layer.getFeature(line["fid"])
+        originals = self._original_boundary_parts(line, current)
+        next_id = self._next_line_id() if len(remaining) > 1 else self._next_id
+        fields = self.layer.fields()
+        length_field = fields.indexFromName("length_m")
+        additions = []
+        for geometry, length in remaining[1:]:
+            feature = QgsFeature(fields)
+            feature.setAttributes(original.attributes())
+            feature.setAttribute("line_id", next_id)
+            feature.setAttribute("length_m", length)
+            feature.setGeometry(geometry)
+            additions.append(feature)
+            next_id += 1
+        command_index = self.layer.undoStack().index()
+        self._own_edit = True
+        self.layer.beginEditCommand(DELETE_SEGMENT_COMMAND)
+        ok = False
+        try:
+            if remaining:
+                geometry, length = remaining[0]
+                ok = (self.layer.changeGeometry(line["fid"], geometry)
+                      and self.layer.changeAttributeValue(line["fid"], length_field, length))
+                for feature in additions:
+                    if not ok or not self.layer.addFeature(feature):
+                        ok = False
+                        break
+            else:
+                ok = self.layer.deleteFeature(line["fid"])
+        except RuntimeError:
+            ok = False
+        finally:
+            try:
+                if ok:
+                    self.layer.endEditCommand()
+                else:
+                    self.layer.destroyEditCommand()
+                    if preview:
+                        self._rollback_boundary_cleanup()
+            finally:
+                self._own_edit = False
+        if not ok:
+            return False
+        self._next_id = next_id
+        self._move_lines = {i: lid for i, lid in self._move_lines.items() if i < command_index}
+        self._move_lines[command_index] = line_id
+        self._dirty = True
+        if remaining and originals:
+            self._boundary_originals[line_id][self._boundary_signature(self.lines[line_id])] = originals
+        self.hide_detach()
+        self.changed.emit()
+        self._select_moved_line(line_id if remaining else None)
+        return True
+
+    def delete_line(self, line_id: Optional[int] = None) -> bool:
+        if self.closed:
+            return False
+        if line_id is None:
+            if not self.can_delete_selected_line():
+                return False
+            if self._selected_segment is not None:
+                return self.delete_segment()
+            line_id = self._selected
+        displayed = self._displayed_lines().get(line_id)
+        preview = displayed is not None and displayed.get("comparison", False)
+        if preview:
+            if not self._boundary_show_stitched or not self.apply_boundary_cleanup():
+                return False
+        ln = self.lines.get(line_id) if line_id is not None else None
+        if ln is None or not self._ensure_editing():
+            if preview:
+                self._rollback_boundary_cleanup()
+            return False
+        self._own_edit = True
+        self.layer.beginEditCommand(DELETE_LINE_COMMAND)
+        ok = False
+        try:
+            ok = self.layer.deleteFeature(ln["fid"])
+        except RuntimeError:
+            ok = False
+        finally:
+            if ok:
+                self.layer.endEditCommand()
+            else:
+                self.layer.destroyEditCommand()
+                if preview:
+                    self._rollback_boundary_cleanup()
             self._own_edit = False
         if not ok:
             return False
         self._dirty = True
+        self.hide_detach()
         self._selected = self._hover = None
         self._refresh_bands()
         self.selection_changed.emit(-1)
@@ -841,14 +1723,39 @@ class ReviewSession(QObject):
         stack = self.layer.undoStack()
         return sum(stack.command(i).text() == DELETE_LINE_COMMAND for i in range(stack.index()))
 
+    @property
+    def segments_deleted_count(self) -> int:
+        stack = self.layer.undoStack()
+        return sum(stack.command(i).text() == DELETE_SEGMENT_COMMAND for i in range(stack.index()))
+
+    @property
+    def added_count(self) -> int:
+        stack = self.layer.undoStack()
+        return sum(stack.command(i).text() == DRAW_LINE_COMMAND for i in range(stack.index()))
+
+    @property
+    def extended_count(self) -> int:
+        stack = self.layer.undoStack()
+        return sum(stack.command(i).text() == EXTEND_LINE_COMMAND for i in range(stack.index()))
+
+    @property
+    def moved_count(self) -> int:
+        stack = self.layer.undoStack()
+        return sum(stack.command(i).text() in POINT_COMMANDS for i in range(stack.index()))
+
     def can_undo(self) -> bool:
         return self.layer.undoStack().canUndo()
 
     def undo(self) -> bool:
         if not self.can_undo():
             return False
+        self.hide_detach()
         stack = self.layer.undoStack()
         restores_delete = stack.undoText() == DELETE_LINE_COMMAND
+        moved_line = (self._move_lines.get(stack.index() - 1)
+                      if stack.undoText() in (*POINT_COMMANDS, DELETE_SEGMENT_COMMAND, EXTEND_LINE_COMMAND) else None)
+        if moved_line is None and self._selected_segment is not None:
+            moved_line = self._selected
         self._own_edit = True
         try:
             stack.undo()
@@ -861,6 +1768,8 @@ class ReviewSession(QObject):
         if restores_delete:
             self.line_restored.emit()
         self.changed.emit()
+        if moved_line is not None:
+            self._select_moved_line(moved_line)
         return True
 
     def handle_action(self, name: str) -> None:
@@ -894,19 +1803,60 @@ class ReviewSession(QObject):
 
     def can_delete_selected_line(self) -> bool:
         line = self.selected_line()
-        return line is not None and not line.get("comparison", False)
+        return line is not None and (not line.get("comparison", False) or self._boundary_show_stitched)
 
     def select_line(self, line_id: Optional[int]) -> None:
+        self._clear_segment()
         ln = self._displayed_lines().get(line_id) if line_id is not None else None
         new = line_id if ln is not None and self.visible(ln) else None
         if new != self._selected:
+            self._vertex_hover = None
             self._selected = new
+            self._cancel_drag()
             self.selection_changed.emit(-1 if new is None else int(new))
         self._hover = None
         self._refresh_bands()
 
     def deselect(self) -> None:
         self.select_line(None)
+
+    def _clear_segment(self) -> None:
+        if self._selected_segment is not None:
+            self._selected_segment = None
+            self.selection_changed.emit(-1 if self._selected is None else self._selected)
+
+    def line_segments(self, line_id):
+        points = self._editable_vertices(line_id) or []
+        return [points[i:i + 2] for i in range(len(points) - 1)]
+
+    def selected_segment(self) -> Optional[QgsGeometry]:
+        if self._selected_segment is None:
+            return None
+        points = self._editable_vertices(self._selected) or []
+        index = self._selected_segment
+        if index + 1 >= len(points):
+            return None
+        return QgsGeometry.fromPolylineXY(points[index:index + 2])
+
+    def _segment_remainder(self, points, index):
+        if self._closed_line(points):
+            return [points[index + 1:] + points[1:index + 1]]
+        return [piece for piece in (points[:index + 1], points[index + 1:]) if len(piece) >= 2]
+
+    def select_at(self, canvas_pt: QgsPointXY) -> None:
+        line_id = self.pick_at(canvas_pt)
+        if line_id is None or line_id != self._selected:
+            self.select_line(line_id)
+            return
+        points = self._editable_vertices(line_id)
+        if not points or len(points) < 3:
+            return
+        shown = crs_util.to_canvas_points(self.canvas(), points, self.crs)
+        index = min(range(len(shown) - 1), key=lambda i: self._closest_on_segment(canvas_pt, shown[i], shown[i + 1])[0])
+        self._selected_segment = index
+        self._hover = None
+        self._refresh_bands()
+        self.selection_changed.emit(line_id)
 
     def hover_line(self, line_id: Optional[int]) -> None:
         if line_id != self._hover:
@@ -928,24 +1878,36 @@ class ReviewSession(QObject):
         return bid
 
     def pick_at(self, canvas_pt: QgsPointXY, px: int = 12) -> Optional[int]:
-        """Hit-test a click or hover given in the MAP CRS (what the canvas hands a map tool).  Both the point and
-        the pixel tolerance are carried into the run's CRS, so it works when the two differ."""
+        """Find the closest displayed line within the given screen-pixel radius."""
         cv = self.canvas()
+        best, line_id = cv.mapUnitsPerPixel() * px, None
+        transform = crs_util.to_canvas_transform(cv, self.crs)
         try:
-            p = crs_util.from_canvas_point(cv, canvas_pt, self.crs)
-            m = cv.mapUnitsPerPixel() * px
-            tol = max(p.distance(crs_util.from_canvas_point(cv, QgsPointXY(canvas_pt.x() + m, canvas_pt.y()), self.crs)),
-                      p.distance(crs_util.from_canvas_point(cv, QgsPointXY(canvas_pt.x(), canvas_pt.y() + m), self.crs)))
-        except Exception:
+            hit_box = self._layer_hit_box(canvas_pt, best, transform)
+        except QgsCsException:
             return None
-        return self.pick(p, tol)
+        point = QgsGeometry.fromPointXY(canvas_pt)
+        for line in self.displayed_lines():
+            if not hit_box.intersects(line["bbox"]):
+                continue
+            geometry = line["geom"]
+            if transform is not None:
+                geometry = QgsGeometry(geometry)
+                try:
+                    geometry.transform(transform)
+                except QgsCsException:
+                    continue
+            distance = geometry.distance(point)
+            if 0 <= distance <= best:
+                best, line_id = distance, line["line_id"]
+        return line_id
 
     def line_anchor_canvas_px(self, line_id: int):
         """Pixel position (in the canvas widget) of the middle of a line, or None."""
         ln = self._displayed_lines().get(line_id)
         if ln is None:
             return None
-        g = ln["geom"]
+        g = (self.selected_segment() if line_id == self._selected else None) or ln["geom"]
         mid = g.interpolate(g.length() / 2.0)
         if mid.isNull():
             return None
@@ -983,7 +1945,7 @@ class ReviewSession(QObject):
         cid = int(ln["class_id"])
         bands = self._bands[key]
         bands[-1].setColor(QColor(theme.class_colour(cid)))
-        if key == "hover":
+        if key in ("hover", "segment_rest"):
             for rb, w in zip(bands, self.hover_widths(cid, self.selection_widths()[0])):
                 rb.setWidth(w)
 
@@ -995,14 +1957,15 @@ class ReviewSession(QObject):
         bands.append(rb)
         return rb
 
-    def _set_band(self, bands: List[QgsRubberBand], line_id: Optional[int]) -> None:
+    def _set_band(self, bands: List[QgsRubberBand], line_id: Optional[int], geometry=None) -> None:
         ln = self._displayed_lines().get(line_id) if line_id is not None else None
         for rb in bands:
             if ln is None:
                 rb.reset(Qgis.GeometryType.Line)
             else:
                 cv = self.canvas()
-                rb.setToGeometry(crs_util.to_canvas_geometry(cv, ln["geom"], self.crs), crs_util.canvas_crs(cv))
+                geom = geometry if geometry is not None else ln["geom"]
+                rb.setToGeometry(crs_util.to_canvas_geometry(cv, geom, self.crs), crs_util.canvas_crs(cv))
 
     def _refresh_bands(self) -> None:
         if self.closed:
@@ -1014,6 +1977,9 @@ class ReviewSession(QObject):
                 self._band("hover", hover, QColor(247, 245, 251, 190))
                 self._band("hover", hover, QColor(theme.LINE_CASING))
                 self._band("hover", hover, QColor(theme.TEXT_2))
+                self._band("segment_rest", hover, QColor(247, 245, 251, 190))
+                self._band("segment_rest", hover, QColor(theme.LINE_CASING))
+                self._band("segment_rest", hover, QColor(theme.TEXT_2))
                 self._band("sel", edge, QColor(theme.SELECT_EDGE))
                 self._band("sel", halo, QColor(theme.SELECT_HALO))
                 self._band("sel", casing, QColor(theme.LINE_CASING))
@@ -1021,15 +1987,40 @@ class ReviewSession(QObject):
             hv = self._hover if self._hover != self._selected else None
             self._dress("hover", hv)
             self._dress("sel", self._selected)
+            if self._drag_geometry is not None and not self._drag_inside:
+                self._bands["sel"][-1].setColor(QColor(theme.WARNING))
             self._set_band(self._bands["hover"], hv)
-            self._set_band(self._bands["sel"], self._selected)
+            segment = self.selected_segment() if self._drag_geometry is None else None
+            rest = None
+            if segment is not None:
+                points = self._editable_vertices(self._selected)
+                rest = QgsGeometry.fromMultiPolylineXY(self._segment_remainder(points, self._selected_segment))
+            self._dress("segment_rest", self._selected)
+            self._set_band(self._bands["segment_rest"], self._selected if rest is not None else None, rest)
+            self._set_band(self._bands["sel"], self._selected,
+                           self._drag_geometry if self._drag_geometry is not None else segment)
+            self._refresh_junction_bands()
             self._refresh_highlight_vertices(hv)
+            self._refresh_vertex_target()
         except RuntimeError:
             pass
 
+    def _refresh_junction_bands(self) -> None:
+        geometries = [g for lid, g in self._drag_geometries.items() if lid != self._selected]
+        bands = self._bands.setdefault("junction", [])
+        while len(bands) < len(geometries):
+            self._band("junction", 3, QColor(theme.SELECT_HALO))
+        for i, band in enumerate(bands):
+            if i >= len(geometries) or not self._display_active:
+                band.hide()
+                continue
+            band.setColor(QColor(theme.SELECT_HALO if self._drag_inside else theme.WARNING))
+            band.setToGeometry(geometries[i], self.crs)
+            band.show()
+
     def _refresh_highlight_vertices(self, hover: Optional[int]) -> None:
         bands = self._bands.get("vertices")
-        if not (self.show_vertices and self._display_active):
+        if not self._display_active or (not self.show_vertices and self._selected is None):
             if bands:
                 bands[0].hide()
             return
@@ -1037,7 +2028,7 @@ class ReviewSession(QObject):
             band = bands[0]
         else:
             band = QgsRubberBand(self.canvas(), Qgis.GeometryType.Point)
-            band.setIcon(QgsRubberBand.ICON_CIRCLE)
+            band.setIcon(QgsRubberBand.IconType.ICON_CIRCLE)
             band.setIconSize(6)
             band.setFillColor(QColor(theme.TEXT))
             band.setStrokeColor(QColor(theme.LINE_CASING))
@@ -1045,13 +2036,42 @@ class ReviewSession(QObject):
             band.setZValue(1)
             self._bands["vertices"] = [band]
         points = []
-        for line_id in (self._selected, hover):
+        for line_id in (self._selected, hover if self.show_vertices else None):
             line = self._displayed_lines().get(line_id)
             if line is not None and self.visible(line):
-                points.extend(QgsPointXY(p) for p in line["geom"].vertices())
+                geom = self._drag_geometry if line_id == self._selected and self._drag_geometry is not None else line["geom"]
+                points.extend(QgsPointXY(p) for p in geom.vertices())
         band.reset(Qgis.GeometryType.Point)
         if points:
             band.setToGeometry(QgsGeometry.fromMultiPointXY(points), self.crs)
+            band.show()
+
+    def _refresh_vertex_target(self) -> None:
+        points = self._editable_vertices(self._selected)
+        target = None
+        if points and self._vertex_hover is not None and self._vertex_hover < len(points):
+            target = points[self._vertex_hover]
+        if self._drag_geometry is not None:
+            target = None
+        for key, point, size, fill in (("vertex_hover", target, 10, QColor(theme.TEXT)),
+                                        ("vertex_snap", self._snap_point, 12, QColor(0, 0, 0, 0))):
+            bands = self._bands.get(key)
+            if point is None or not self._display_active:
+                if bands:
+                    bands[0].hide()
+                continue
+            if bands:
+                band = bands[0]
+            else:
+                band = QgsRubberBand(self.canvas(), Qgis.GeometryType.Point)
+                band.setIcon(QgsRubberBand.IconType.ICON_CIRCLE)
+                band.setIconSize(size)
+                band.setWidth(2)
+                band.setStrokeColor(QColor(theme.ACCENT))
+                band.setFillColor(fill)
+                band.setZValue(2)
+                self._bands[key] = [band]
+            band.setToGeometry(QgsGeometry.fromPointXY(point), self.crs)
             band.show()
 
     def _clear_bands(self) -> None:
@@ -1073,7 +2093,10 @@ class ReviewSession(QObject):
         return self.ctx.iface.mapCanvas()
 
     def zoom_to_area(self) -> None:
-        crs_util.zoom_to_rect(self.canvas(), self.area_geom.boundingBox(), self.crs, 1.15)
+        rect = self.area_geom.boundingBox() if self.ref else self.layer.extent()
+        if self.ref is None and not rect.isNull() and rect.isEmpty():
+            rect.grow(max(rect.width(), rect.height()) * 0.05)
+        crs_util.zoom_to_rect(self.canvas(), rect, self.crs, 1.15)
 
     def _hook_canvas(self) -> None:
         try:
@@ -1092,6 +2115,7 @@ class ReviewSession(QObject):
 
     def _on_canvas_crs(self) -> None:
         if not self.closed:
+            self._cancel_drag()
             self._refresh_bands()
             self._refresh_tile_grid()
 
@@ -1122,7 +2146,7 @@ class ReviewSession(QObject):
                 continue
             parts = [pts for pts in _line_parts(line["geom"]) if len(pts) >= 2]
             for pts in parts:
-                length = line["length_m"] if len(parts) == 1 else round(self.px_len_m(self.to_px(pts)), 2)
+                length = line["length_m"] if len(parts) == 1 else round(self.line_length_m(pts), 2)
                 if length >= MIN_LINE_M:
                     yield line["class_id"], length, pts
 
@@ -1153,7 +2177,7 @@ class ReviewSession(QObject):
             final_name, path = self.resolve_target(name, fmt, folder)
         except Exception as e:
             raise export_mod.explain(e, Path(folder or self.export_folder) / f"x{export_mod.extension(fmt)}") from e
-        res = export_mod.write_lines(path, fmt, rows, self.crs.toWkt(), final_name)
+        res = export_mod.write_lines(path, fmt, rows, self.crs.toWkt(), final_name, run_record=self.source.run_record)
         uri = f"{res['path']}|layername={res['layer_name']}" if fmt == "GeoPackage" else res["path"]
         res["style_saved"] = self._store_default_style(uri, fmt)
         layer = None
@@ -1169,7 +2193,47 @@ class ReviewSession(QObject):
         res.update(lines=len(rows), length_km=sum(by.values()), by_class_km=by, layer=layer,
                    layer_id=layer.id() if layer else "", layer_added=layer is not None, name=final_name,
                    folder=str(path.parent), add_to_map=add)
+        self._unsaved_edits = False
+        self._saved_class_on = dict(self.class_on)
         return res
+
+    def has_unsaved_edits(self) -> bool:
+        return not self.closed and (self._unsaved_edits
+                                    or self.edit_mode and any(self.class_on[line["class_id"]]
+                                        != self._saved_class_on[line["class_id"]] for line in self.lines.values()))
+
+    def can_save_in_place(self) -> bool:
+        return not self.closed and self.source.can_replace(
+            line for line in self.lines.values() if self.class_on[line["class_id"]])
+
+    def save_in_place(self) -> Dict[str, Any]:
+        """Save the shown classes through the source provider and return the results card data."""
+        source = self.source
+        path = Path(source.path) if source.path else Path(self.export_folder) / self.layer_name
+        if not self.can_save_in_place():
+            raise export_mod.ExportError(export_mod.NOT_WRITABLE, path.parent)
+        rows = [line for line in self.lines.values() if self.class_on[line["class_id"]]]
+        try:
+            source.replace_lines(rows)
+        except (OSError, RuntimeError, ValueError) as e:
+            raise export_mod.explain(e, path) from e
+
+        layer = source.layer
+        layer.reload()
+        layer.updateExtents(force=True)
+        layer.triggerRepaint()
+        style_saved = bool(source.format and self._store_default_style(layer.source(), source.format))
+        source.set_visible(True)
+        self._unsaved_edits = False
+        self._saved_class_on = dict(self.class_on)
+        by = {cid: 0.0 for cid in self.class_on}
+        for line in rows:
+            by[line["class_id"]] += line["length_m"] / 1000.0
+        return {"path": source.path, "folder": str(path.parent), "name": layer.name(),
+                "layer_name": source.layer_name or layer.name(), "format": source.format, "crs": self.crs.authid(),
+                "feature_count": layer.featureCount(), "lines": len(rows), "length_km": sum(by.values()),
+                "by_class_km": by, "layer": layer, "layer_id": source.layer_id, "layer_added": True,
+                "add_to_map": True, "style_saved": style_saved}
 
     def _store_default_style(self, uri: str, fmt: str) -> bool:
         """The exported file carries the line palette as its default style, so it looks the same when it is
@@ -1252,7 +2316,14 @@ class ReviewSession(QObject):
         """Remove every review layer, band and hook, and restore the map tool.  Raw lines are not kept."""
         if self.closed:
             return
+        self._cancel_drag()
         self.closed = True
+        if self.edit_mode:
+            try:
+                self.source.layer.editingStarted.disconnect(self._layer_changed)
+                self.source.layer.editingStopped.disconnect(self._layer_changed)
+            except RuntimeError:
+                pass
         self.keys_wanted = False
         self._deb.stop()
         try:
@@ -1298,3 +2369,4 @@ class ReviewSession(QObject):
                 pass
         prj.removeMapLayers([i for i in self._layer_ids if prj.mapLayer(i) is not None])
         self.layers.clear()
+        self.source.set_visible(True)

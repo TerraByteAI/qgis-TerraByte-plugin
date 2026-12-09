@@ -16,6 +16,7 @@ TILE_PX = 512
 COARSE_GSD_M = 1.0
 
 OK, ONLINE, NO_POSITION, NOT_COLOUR, COARSE, INVALID = "ok", "online", "nopos", "notcolour", "coarse", "invalid"
+BLOCKED = "blocked"
 
 
 @dataclass
@@ -43,6 +44,7 @@ class ImageryInfo:
     scale: float = 1.0
     image_from: str = "file"
     target_choice: str = "image"
+    web: Optional[Any] = None
 
     @property
     def usable(self) -> bool:
@@ -51,6 +53,10 @@ class ImageryInfo:
     @property
     def rotated(self) -> bool:
         return bool(self.footprint)
+
+    @property
+    def is_web(self) -> bool:
+        return self.web is not None
 
     @property
     def tile_side_m(self) -> float:
@@ -136,10 +142,13 @@ def _metres_per_unit(crs, extent) -> float:
 
 
 def inspect_layer(layer: Any) -> ImageryInfo:
-    """Classify a QgsRasterLayer for Road Extractor (file rasters only; XYZ/WMS are never offered).  Coarse and
-    non-RGB rasters are classified but still usable."""
+    """Classify a QgsRasterLayer for Road Extractor (file rasters and supported online imagery).  Coarse and non-RGB
+    rasters are classified but still usable."""
     from osgeo import gdal
+    from .webimagery import WEB_PROVIDERS, inspect_web_layer
 
+    if layer.providerType() in WEB_PROVIDERS:
+        return inspect_web_layer(layer)
     info = ImageryInfo(layer_id=layer.id(), name=layer.name(), source=layer.source(),
                        provider=layer.providerType())
     if not layer.isValid():

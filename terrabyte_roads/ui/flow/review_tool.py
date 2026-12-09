@@ -1,4 +1,4 @@
-"""Handle map selection, hover, panning and review keyboard shortcuts."""
+"""Handle map selection, hover, vertex dragging, line drawing, panning and review keyboard shortcuts."""
 from __future__ import annotations
 
 import sys
@@ -6,20 +6,22 @@ import time
 import weakref
 from typing import Dict, Optional
 
+from qgis.core import QgsCsException, QgsPointXY
 from qgis.gui import QgsMapTool
 from qgis.PyQt.QtCore import QEvent, QObject, QPoint, Qt, pyqtSignal
-from qgis.PyQt.QtWidgets import (QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication, QComboBox,
-                                 QLineEdit, QPlainTextEdit, QTextEdit, QWidget)
+from qgis.PyQt.QtWidgets import (QAbstractButton, QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication,
+                                 QComboBox, QLineEdit, QPlainTextEdit, QTextEdit, QWidget)
 
 KEY = Qt.Key
 MOD = Qt.KeyboardModifier
 _OTHER = {KEY.Key_Delete: "delete", KEY.Key_Backspace: "delete", KEY.Key_Escape: "deselect"}
-CLAIMED = set(_OTHER) | {KEY.Key_Z}
+_DRAW = {KEY.Key_Backspace: "draw_remove", KEY.Key_Enter: "draw_finish", KEY.Key_Return: "draw_finish"}
+CLAIMED = set(_OTHER) | set(_DRAW) | {KEY.Key_Z}
 MAC = sys.platform == "darwin"
 DRAG_PX = 4
 PRESS_KEPT_S = 10.0
 _SO, _KP, _KR = QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease
-LATE = ("delete", "undo")
+LATE = ("delete", "undo", "draw_remove", "draw_finish")
 
 
 def _plain(modifiers) -> bool:
@@ -28,15 +30,18 @@ def _plain(modifiers) -> bool:
     return not (modifiers & mask)
 
 
-def key_action(key: int, modifiers) -> Optional[str]:
+def key_action(key: int, modifiers, drawing: bool = False) -> Optional[str]:
     """The review action for a key press, or None when the key is not ours.
 
-    Delete and Backspace delete, Esc deselects, Ctrl+Z (Cmd+Z on a Mac, which Qt reports as Control) undoes."""
+    Delete and Backspace delete, Esc deselects, Ctrl+Z (Cmd+Z on a Mac, which Qt reports as Control) undoes.  While
+    drawing, Backspace removes the last point and Enter finishes the line."""
     if key == KEY.Key_Z:
         only = modifiers & (MOD.ControlModifier | MOD.AltModifier | MOD.MetaModifier | MOD.ShiftModifier)
         return "undo" if only == MOD.ControlModifier else None
     if not _plain(modifiers) or modifiers & MOD.ShiftModifier:
         return None
+    if drawing and key in _DRAW:
+        return _DRAW[key]
     return _OTHER.get(key)
 
 
@@ -107,7 +112,7 @@ class _Filter(QObject):
                     return False
                 ev.accept()
                 return True
-            act = key_action(ev.key(), ev.modifiers())
+            act = key_action(ev.key(), ev.modifiers(), self.tool.drawing)
             if typ == _KR:
                 return self._released(obj, ev, act)
             if not act or not self._ours(obj):
@@ -116,7 +121,7 @@ class _Filter(QObject):
                 ev.accept()
                 return True
             self._down[int(ev.key())] = time.monotonic()
-            if ev.isAutoRepeat() and act == "undo":
+            if ev.isAutoRepeat() and act in ("undo", "draw_finish"):
                 return True
             sess.rearm()
             self.tool.dispatch(act)
@@ -142,8 +147,10 @@ class _Filter(QObject):
         fw = self._focus(obj)
         if fw is None or _uses_keys(fw) or not self._ours(fw):
             return False
+        if act == "draw_finish" and isinstance(fw, QAbstractButton):
+            return False
         sess = self.tool.session
-        if act == "undo" and not sess.undo_is_ours():
+        if act == "undo" and not self.tool.drawing and not sess.undo_is_ours():
             ev.accept()
             return True
         self.late += 1
@@ -154,9 +161,10 @@ class _Filter(QObject):
 
 
 class ReviewTool(QgsMapTool):
-    """Review keys, hover, click-to-pick and pan.  Actions go to the session (``session.handle_action``)."""
+    """Review keys, hover, click-to-pick, vertex drag, drawing and pan."""
 
     action = pyqtSignal(str)
+    drawing_changed = pyqtSignal()
 
     _trb = True
 
@@ -166,8 +174,20 @@ class ReviewTool(QgsMapTool):
         self._filter = _Filter(self)
         self._installed = False
         self._targets = []
+        self._right_press: Optional[QPoint] = None
+        self._right_dragged = False
         self._press: Optional[QPoint] = None
+        self._vertex_press: Optional[tuple[int, int]] = None
+        self._show_detach_on_release = False
         self._dragging = False
+        self.drawing = False
+        self._draw_class = 2
+        self._extension_class: Optional[int] = None
+        self.draw_points: list[QgsPointXY] = []
+        self._draw_snaps = []
+        self.extension: Optional[tuple[int, bool]] = None
+        self._draw_cursor: Optional[tuple[QPoint, bool]] = None
+        self._draw_last_click: Optional[QPoint] = None
 
     def activate(self) -> None:
         super().activate()
@@ -186,6 +206,8 @@ class ReviewTool(QgsMapTool):
         self._emit_state(True)
 
     def deactivate(self) -> None:
+        self.cancel_drag()
+        self.cancel_drawing()
         super().deactivate()
         try:
             wanted = self.session.keys_wanted and not self.session.closed
@@ -235,6 +257,8 @@ class ReviewTool(QgsMapTool):
             pass
 
     def release(self) -> None:
+        self._right_press = None
+        self.cancel_drawing()
         if self._installed:
             app = QApplication.instance()
             try:
@@ -259,48 +283,297 @@ class ReviewTool(QgsMapTool):
 
     def dispatch(self, name: str) -> None:
         try:
+            if self.drawing:
+                if name == "deselect":
+                    self.cancel_drawing()
+                elif name in ("draw_remove", "undo"):
+                    self._remove_draw_point()
+                elif name == "draw_finish":
+                    self.finish_drawing()
+                return
+            if self._vertex_press is not None and self._dragging:
+                if name in ("deselect", "undo"):
+                    self.cancel_drag()
+                    return
+                if name == "delete":
+                    return
             self.action.emit(name)
             self.session.handle_action(name)
         except RuntimeError:
             return
 
     def keyPressEvent(self, e) -> None:
-        act = key_action(e.key(), e.modifiers())
+        act = key_action(e.key(), e.modifiers(), self.drawing)
         if act is None:
             e.ignore()
             return
         e.accept()
         self.dispatch(act)
 
+    @property
+    def draw_class(self) -> int:
+        return self._extension_class or self._draw_class
+
+    def default_draw_class(self) -> Optional[int]:
+        selected = self.session.selected_line()
+        preferred = [selected["class_id"] if selected is not None else None, self.session.last_draw_class, 2]
+        return next((cid for cid in preferred + list(self.session.class_on)
+                     if self.session.class_on.get(cid, False)), None)
+
+    def start_drawing(self, class_id: Optional[int] = None) -> None:
+        if self.drawing or self.session.closed:
+            return
+        class_id = class_id if self.session.class_on.get(class_id, False) else self.default_draw_class()
+        if class_id is None:
+            return
+        if not self.is_active():
+            self.session.rearm(force=True)
+            if not self.is_active():
+                return
+        self.cancel_drag()
+        self.session.hide_detach()
+        self.session.hover_vertex(None)
+        self.session.hover_line(None)
+        self._press, self._dragging = None, False
+        self._draw_class = class_id
+        self.drawing = True
+        self.canvas().setCursor(Qt.CursorShape.CrossCursor)
+        self.drawing_changed.emit()
+
+    def set_draw_class(self, class_id: int) -> None:
+        if self.extension is None and self.session.class_on.get(class_id, False):
+            self._draw_class = class_id
+            if self.drawing:
+                self._refresh_drawing()
+
+    def cancel_drawing(self) -> None:
+        if not self.drawing:
+            return
+        self.drawing = False
+        self.draw_points, self._draw_snaps = [], []
+        self.extension = None
+        self._extension_class = None
+        self._draw_cursor, self._draw_last_click = None, None
+        self._press, self._dragging = None, False
+        try:
+            self.session.clear_draw_preview()
+            self.canvas().setCursor(Qt.CursorShape.ArrowCursor)
+            self.drawing_changed.emit()
+        except RuntimeError:
+            pass
+
+    def finish_drawing(self) -> bool:
+        if not self.drawing:
+            return False
+        points, snaps = self.draw_points, self._draw_snaps
+        class_id, extension = self.draw_class, self.extension
+        self.cancel_drawing()
+        return self.session.finish_drawing(points, class_id, extension=extension, snaps=snaps)
+
+    def _drawing_target(self):
+        if self._draw_cursor is None:
+            return None, None
+        position, free = self._draw_cursor
+        try:
+            return self.session.draw_target(self.toMapCoordinates(position), self.draw_points, free=free)
+        except QgsCsException:
+            return None, None
+
+    def _refresh_drawing(self) -> None:
+        point, snap = self._drawing_target()
+        self.session.draw_preview(self.draw_points, point, self.draw_class, snapped=point if snap else None)
+
+    def _add_draw_point(self, e, start=False) -> None:
+        position, free = QPoint(e.pos()), bool(e.modifiers() & MOD.ShiftModifier)
+        try:
+            point, snap = self.session.draw_target(self.toMapCoordinates(position), self.draw_points, free=free)
+        except QgsCsException:
+            return
+        if not self.session.can_place_draw_point(point):
+            return
+        if start:
+            self.start_drawing(self.draw_class)
+            if not self.drawing:
+                return
+        self._draw_last_click = position
+        self._draw_cursor = position, free
+        if self.draw_points and point == self.draw_points[-1]:
+            return
+        if not self.draw_points:
+            self.extension = self.session.draw_extension(point, snap)
+            if self.extension is not None:
+                line_id, _ = self.extension
+                self._extension_class = self.session._displayed_lines()[line_id]["class_id"]
+                self.drawing_changed.emit()
+        self.draw_points.append(point)
+        self._draw_snaps.append(snap)
+        self.session.draw_preview(self.draw_points, None, self.draw_class, snapped=point if snap else None)
+
+    def _remove_draw_point(self) -> None:
+        if not self.draw_points:
+            return
+        self.draw_points.pop()
+        self._draw_snaps.pop()
+        self._draw_last_click = None
+        if not self.draw_points and self.extension is not None:
+            self.extension = None
+            self._extension_class = None
+            self.drawing_changed.emit()
+        self._refresh_drawing()
+
+    def cancel_drag(self) -> None:
+        """Forget the handle press and any preview so its eventual release does nothing."""
+        self._right_press = None
+        if self._vertex_press is None:
+            return
+        self._press, self._vertex_press, self._dragging = None, None, False
+        self._show_detach_on_release = False
+        try:
+            self.session.clear_drag_preview()
+            self.session.hover_vertex(None)
+            self.canvas().setCursor(Qt.CursorShape.ArrowCursor)
+        except RuntimeError:
+            pass
+
+    def _hover_at(self, canvas_pt: QgsPointXY) -> None:
+        index = self.session.vertex_at(canvas_pt)
+        self.session.hover_vertex(index)
+        if index is not None:
+            self.session.hover_line(None)
+            cursor = Qt.CursorShape.SizeAllCursor
+        else:
+            lid = self.session.pick_at(canvas_pt)
+            self.session.hover_line(lid)
+            cursor = Qt.CursorShape.PointingHandCursor if lid is not None else Qt.CursorShape.ArrowCursor
+        self.canvas().setCursor(cursor)
+
+    def _vertex_point(self, e, line_id: int, index: int) -> tuple[Optional[QgsPointXY], Optional[QgsPointXY]]:
+        """Return the target and any snap to a stationary vertex or segment, both in the run CRS."""
+        canvas_pt = self.toMapCoordinates(e.pos())
+        try:
+            if not (e.modifiers() & MOD.ShiftModifier):
+                snapped = self.session.snap_target(canvas_pt, line_id, index=index)
+                if snapped is not None:
+                    return snapped, snapped
+                neighbour = self.session.neighbor_target(canvas_pt, line_id, index)
+                if neighbour is not None:
+                    return neighbour, None
+            return self.session.canvas_point(canvas_pt), None
+        except QgsCsException:
+            return None, None
+
     def canvasPressEvent(self, e) -> None:
+        if self.drawing:
+            if e.button() == Qt.MouseButton.LeftButton:
+                self._press, self._dragging = QPoint(e.pos()), False
+            return
+        if e.button() == Qt.MouseButton.RightButton:
+            self._right_press, self._right_dragged = QPoint(e.pos()), False
+            return
+        was_showing_detach = self.session.detach_index is not None
+        self.session.hide_detach()
         if e.button() == Qt.MouseButton.LeftButton:
+            self.cancel_drag()
             self._press, self._dragging = QPoint(e.pos()), False
+            self._show_detach_on_release = not was_showing_detach
+            lid = self.session.selected_id()
+            if lid is not None:
+                index = self.session.vertex_at(self.toMapCoordinates(e.pos()))
+                if index is not None:
+                    self._vertex_press = lid, index
+
+    def canvasDoubleClickEvent(self, e) -> None:
+        if self.drawing:
+            if e.button() == Qt.MouseButton.LeftButton:
+                if self._draw_last_click is None or (e.pos() - self._draw_last_click).manhattanLength() >= DRAG_PX:
+                    self._add_draw_point(e)
+                self.finish_drawing()
+            return
+        self.session.hide_detach()
+        super().canvasDoubleClickEvent(e)
 
     def canvasMoveEvent(self, e) -> None:
-        if self._press is not None and (e.buttons() & Qt.MouseButton.LeftButton):
-            if not self._dragging and (e.pos() - self._press).manhattanLength() >= DRAG_PX:
-                self._dragging = True
-            if self._dragging:
-                self.canvas().panAction(e)
-            return
         try:
-            lid = self.session.pick_at(self.toMapCoordinates(e.pos()))
-            self.session.hover_line(lid)
-            self.canvas().setCursor(Qt.CursorShape.PointingHandCursor if lid is not None
-                                    else Qt.CursorShape.ArrowCursor)
+            if self._right_press is not None and e.buttons() & Qt.MouseButton.RightButton:
+                if (e.pos() - self._right_press).manhattanLength() >= DRAG_PX:
+                    self._right_dragged = True
+                return
+            if e.buttons() & Qt.MouseButton.LeftButton:
+                if self._press is None:
+                    return
+                if not self._dragging:
+                    if (e.pos() - self._press).manhattanLength() < DRAG_PX:
+                        return
+                    self._dragging = True
+                    if self.drawing:
+                        self._draw_cursor = None
+                        self._refresh_drawing()
+                    else:
+                        self.session.hover_vertex(None)
+                if self._vertex_press is None:
+                    self.canvas().panAction(e)
+                    return
+                lid, index = self._vertex_press
+                point, snapped = self._vertex_point(e, lid, index)
+                self.session.set_snap_point(snapped)
+                if point is None:
+                    self.session.clear_drag_preview()
+                    valid = False
+                else:
+                    valid = self.session.drag_preview(lid, index, point)
+                self.canvas().setCursor(Qt.CursorShape.SizeAllCursor if valid else Qt.CursorShape.ForbiddenCursor)
+                return
+            if self.drawing:
+                self._draw_cursor = QPoint(e.pos()), bool(e.modifiers() & MOD.ShiftModifier)
+                self._refresh_drawing()
+            else:
+                self._hover_at(self.toMapCoordinates(e.pos()))
         except RuntimeError:
             return
 
     def canvasReleaseEvent(self, e) -> None:
-        if e.button() != Qt.MouseButton.LeftButton:
+        if e.button() == Qt.MouseButton.RightButton:
+            press, self._right_press = self._right_press, None
+            try:
+                if self.drawing:
+                    self.finish_drawing()
+                elif (press is not None and not self._right_dragged
+                      and (e.pos() - press).manhattanLength() < DRAG_PX
+                      and self.session.pick_at(self.toMapCoordinates(e.pos())) is None):
+                    self._add_draw_point(e, start=True)
+                    self.canvas().setFocus()
+            except RuntimeError:
+                pass
             return
-        was_drag, self._press, self._dragging = self._dragging, None, False
-        if was_drag:
-            self.canvas().panActionEnd(e.pos())
+        if e.button() != Qt.MouseButton.LeftButton or self._press is None:
             return
+        was_drag, vertex_press = self._dragging, self._vertex_press
+        show_detach = self._show_detach_on_release
+        self._press, self._vertex_press, self._dragging = None, None, False
+        self._show_detach_on_release = False
         try:
-            lid = self.session.pick_at(self.toMapCoordinates(e.pos()))
-            self.session.select_line(lid)
+            if self.drawing:
+                if was_drag:
+                    self.canvas().panActionEnd(e.pos())
+                    self.canvas().setCursor(Qt.CursorShape.CrossCursor)
+                    return
+                self._add_draw_point(e)
+            elif vertex_press is not None:
+                lid, index = vertex_press
+                if self.session.selected_id() == lid:
+                    if was_drag:
+                        point, _ = self._vertex_point(e, lid, index)
+                        self.session.clear_drag_preview()
+                        if point is not None:
+                            self.session.move_vertex(lid, index, point)
+                    elif show_detach:
+                        self.session.show_detach(index)
+                self._hover_at(self.toMapCoordinates(e.pos()))
+            elif was_drag:
+                self.canvas().panActionEnd(e.pos())
+                return
+            else:
+                self.session.select_at(self.toMapCoordinates(e.pos()))
         except RuntimeError:
             return
         self.canvas().setFocus()

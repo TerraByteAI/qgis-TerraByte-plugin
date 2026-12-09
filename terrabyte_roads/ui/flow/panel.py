@@ -338,7 +338,9 @@ class ExtractionWorkspace(QWidget):
             self.actions.addWidget(screen)
 
     def activate(self, ctx, board, screen):
-        show_context = board not in SETUP_BOARDS and ctx.imagery is not None
+        editing = getattr(ctx.review, "edit_mode", False)
+        edit_saved = board == "RV-Results" and (ctx.extras.get("last_export") or {}).get("edited")
+        show_context = board not in SETUP_BOARDS and ctx.imagery is not None and not (editing or edit_saved)
         self.context.setVisible(show_context)
         if show_context:
             self.context.refresh()
@@ -431,6 +433,20 @@ class RoadExtractorPanel(QDockWidget):
         except RuntimeError:
             pass
         super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if getattr(self.ctx.review, "edit_mode", False):
+            before_close = getattr(self.current_screen(), "before_close", None)
+            if callable(before_close) and not before_close():
+                event.ignore()
+                from ...plugin import no_menu_role
+
+                action = no_menu_role(self.toggleViewAction())
+                blocked = action.blockSignals(True)
+                action.setChecked(True)
+                action.blockSignals(blocked)
+                return
+        super().closeEvent(event)
 
     def screen(self, board: str) -> Optional[Screen]:
         if board in self._screens:

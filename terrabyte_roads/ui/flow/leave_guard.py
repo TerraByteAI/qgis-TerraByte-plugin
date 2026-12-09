@@ -191,12 +191,16 @@ class LeaveGuard(QObject):
             self.release("card")
 
     def at_stake(self) -> bool:
-        return self.lines_at_stake() or self.run_at_stake() or self.card_at_stake()
+        return (self._editing() or self.lines_at_stake() or self.run_at_stake() or self.card_at_stake())
+
+    def _editing(self) -> bool:
+        s = getattr(self.ctx, "review", None)
+        return s is not None and not s.closed and s.edit_mode
 
     def lines_at_stake(self) -> bool:
         s = getattr(self.ctx, "review", None)
         try:
-            return s is not None and not s.closed and bool(s.has_lines())
+            return s is not None and not s.closed and (s.has_unsaved_edits() if s.edit_mode else s.has_lines())
         except RuntimeError:
             return False
 
@@ -482,17 +486,23 @@ class LeaveGuard(QObject):
             QTimer.singleShot(0, lambda: self.release("card") if not self.card_at_stake() else None)
 
     def _ask(self, kind: str, proceed: Optional[Callable[[], Any]]) -> Any:
-        """Open RV-Exit (a review with lines), the run's question (a run at stake) or the card's question
-        (``card_at_stake``); ``proceed`` runs once the user chooses to leave (the review or the run is gone by then)."""
+        """Ask before QGIS leaves while an edit, a review with lines or a run is at stake; ``proceed`` runs once the
+        user chooses to leave."""
         ctx = self.ctx
-        self.asked.append(kind)
-        ctx.after_leave = proceed
         panel = getattr(ctx, "panel", None)
         try:
             if panel is not None and not panel.isVisible():
                 panel.show()
         except RuntimeError:
             pass
+        if self._editing():
+            from .review import ask_edit_exit
+
+            if self.lines_at_stake():
+                self.asked.append(kind)
+            return ask_edit_exit(ctx, proceed)
+        self.asked.append(kind)
+        ctx.after_leave = proceed
         if not self.lines_at_stake() and self.run_at_stake():
             from .extract import ask_leave_run
 

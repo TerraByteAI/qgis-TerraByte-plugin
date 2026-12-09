@@ -14,7 +14,7 @@ from __future__ import annotations
 import weakref
 from typing import Callable, Dict, List, Optional
 
-from qgis.core import Qgis, QgsGeometry, QgsPointXY, QgsRectangle
+from qgis.core import Qgis, QgsGeometry, QgsPointXY, QgsRectangle, QgsVectorLayer
 from qgis.gui import QgsMapCanvas, QgsMapTool, QgsRubberBand
 from qgis.PyQt.QtCore import QEvent, QObject, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor
@@ -129,6 +129,7 @@ class AreaPreview:
         self.run = None
         self.area: Optional[AreaChoice] = None
         self.geom: Optional[QgsGeometry] = None
+        self.crs = ""
         self._sig = SignalGroup()
         self.rb_tiles_case = _band(canvas, POLY, None, GRID_CASING, GRID_CASE_PX)
         self.rb_tiles = _band(canvas, POLY, _rgba(theme.ACCENT, 0.06), _rgba(theme.ACCENT, 0.8), GRID_PX)
@@ -141,8 +142,9 @@ class AreaPreview:
         self._bar = MessageBarHook(self._place)
         self._dead = False
 
-    def set_area(self, area: Optional[AreaChoice], geom: Optional[QgsGeometry] = None) -> None:
+    def set_area(self, area: Optional[AreaChoice], geom: Optional[QgsGeometry] = None, *, crs: str = "") -> None:
         self.area, self.geom = area, geom
+        self.crs = area.crs if area is not None else crs
         self.redraw()
 
     def _bands(self) -> list:
@@ -154,15 +156,15 @@ class AreaPreview:
         for rb in self._bands():
             rb.reset(POLY)
         a = self.area
+        cv = self.canvas
+        outline = QgsGeometry.fromWkt(a.geometry_wkt) if (a is not None and a.tile_count and a.geometry_wkt) else self.geom
+        if outline is not None and not outline.isNull() and not outline.isEmpty():
+            g = crs_util.to_canvas_geometry(cv, outline, self.crs)
+            self.rb_case.setToGeometry(g, None)
+            self.rb_edge.setToGeometry(g, None)
         if a is None:
             self.label.hide()
             return
-        cv = self.canvas
-        outline = QgsGeometry.fromWkt(a.geometry_wkt) if (a.tile_count and a.geometry_wkt) else self.geom
-        if outline is not None and not outline.isNull() and not outline.isEmpty():
-            g = crs_util.to_canvas_geometry(cv, outline, a.crs)
-            self.rb_case.setToGeometry(g, None)
-            self.rb_edge.setToGeometry(g, None)
         if a.tiles and len(a.tiles) <= MAX_DRAWN_TILES:
             tr = crs_util.to_canvas_transform(cv, a.crs)
             rects = []
@@ -218,6 +220,7 @@ class AreaPreview:
 
 _MOD = Qt.KeyboardModifier
 DRAW_KEYS = (Qt.Key.Key_Backspace, Qt.Key.Key_Delete)
+PLUGIN_LAYER_PROP = "terrabyte_roads/review"
 
 
 def draw_key(key, modifiers) -> bool:
@@ -231,7 +234,8 @@ def _text_entry(w) -> bool:
 
 
 class DrawKeys(QObject):
-    """Handle unmodified Backspace and Delete on the map or dock while drawing or previewing an extraction area."""
+    """Handle unmodified Backspace and Delete on the map or dock while drawing or previewing an extraction area.  The
+    keys stay with QGIS while the user edits their own layer with features selected (``users_edit``)."""
 
     PROP = "_trb_draw_keys"
 
@@ -254,12 +258,22 @@ class DrawKeys(QObject):
         except RuntimeError:
             return False
 
+    def users_edit(self) -> bool:
+        """True when the key belongs to QGIS: the active layer is the user's own vector layer (not one of the plugin's),
+        in editing mode, with features selected, so QGIS asks to delete them as it does without the plugin."""
+        try:
+            layer = self.canvas.currentLayer()
+            return (isinstance(layer, QgsVectorLayer) and not layer.customProperty(PLUGIN_LAYER_PROP)
+                    and layer.isEditable() and layer.selectedFeatureCount() > 0)
+        except RuntimeError:
+            return False
+
     def eventFilter(self, obj, ev):
         typ = ev.type()
         if typ not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
             return False
         try:
-            if not draw_key(ev.key(), ev.modifiers()) or not self._ours(obj):
+            if not draw_key(ev.key(), ev.modifiers()) or not self._ours(obj) or self.users_edit():
                 return False
             ev.accept()
             if typ == QEvent.Type.KeyPress:
@@ -323,10 +337,12 @@ class DrawAreaTool(QgsMapTool):
     cancelled = pyqtSignal()
 
     def __init__(self, canvas: QgsMapCanvas, info: ImageryInfo, tiles_left: Callable[[], Optional[int]],
-                 panel: Optional[QWidget] = None):
+                 panel: Optional[QWidget] = None, *, web_area=None):
         super().__init__(canvas)
         self.canvas_ = canvas
         self.info = info
+        self.web_area = web_area
+        self.area_warning = ""
         self.tiles_left = tiles_left
         self.points: List[QgsPointXY] = []
         self.count = 0
@@ -372,6 +388,7 @@ class DrawAreaTool(QgsMapTool):
     def reset(self) -> None:
         """Forget the rectangle (Redraw): nothing on the map, ready for a new drag."""
         self.points, self.area, self.count, self.anchor, self.whole = [], None, 0, None, False
+        self.area_warning = ""
         self.preview.set_area(None)
         self.preview.set_hint("Drag to draw a rectangle")
 
@@ -385,10 +402,14 @@ class DrawAreaTool(QgsMapTool):
 
     def refresh(self) -> None:
         g = self.geometry() if self.can_finish() else None
-        area = compute_grid(self.info, g, source="raster" if self.whole else "drawn") if g is not None else None
+        self.area_warning = ""
+        if g is not None and self.web_area is not None:
+            area, self.area_warning = self.web_area(g)
+        else:
+            area = compute_grid(self.info, g, source="raster" if self.whole else "drawn") if g is not None else None
         self.area = area
         self.count = area.tile_count if area else 0
-        self.preview.set_area(area, g)
+        self.preview.set_area(area, g if area is not None or self.area_warning else None, crs=self.info.crs)
         if area is not None and area.tile_count == 0:
             self.preview.set_hint(outside_text(self.info.name), danger=True)
         else:
@@ -398,6 +419,7 @@ class DrawAreaTool(QgsMapTool):
     def show_area(self, area: AreaChoice) -> None:
         """Show a rectangle drawn earlier (back from the run check)."""
         self.area, self.count = area, area.tile_count
+        self.area_warning = ""
         self.whole = bool(getattr(area, "whole_image", False))
         self.preview.set_area(area, QgsGeometry.fromWkt(area.geometry_wkt))
         self.preview.set_hint("Drag again to redraw")
@@ -416,7 +438,7 @@ class DrawAreaTool(QgsMapTool):
     def release(self) -> bool:
         """The mouse button went up: the rectangle is final.  True when it covers some of the imagery."""
         self.anchor = None
-        if not self.can_finish() or self.area is None or self.area.tile_count == 0:
+        if not self.can_finish() or (not self.count and not self.area_warning):
             return False
         g = self.geometry()
         self.drawn.emit(g)
@@ -458,6 +480,10 @@ class DrawAreaTool(QgsMapTool):
 
     def canvasReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self.anchor is not None:
+            if self.web_area is not None:
+                point = e.mapPoint()
+                if point != self.points[2]:
+                    self.drag_to(point)
             self.release()
 
     def keyPressEvent(self, e):
@@ -467,7 +493,7 @@ class DrawAreaTool(QgsMapTool):
             else:
                 self.cancel()
             e.accept()
-        elif draw_key(e.key(), e.modifiers()):
+        elif draw_key(e.key(), e.modifiers()) and not self.keys.users_edit():
             e.ignore()
 
     def activate(self):
