@@ -390,8 +390,93 @@ class _NoDoubleClick(QObject):
         return ev.type() == QEvent.Type.MouseButtonDblClick
 
 
-class _DismissDetach(QObject):
-    """Dismiss Detach on presses handled by other map overlays."""
+class _RingButton(QPushButton):
+    """One button of the point and segment ring.  An action that is not available stays visible, dimmed, and its tooltip
+    says why."""
+
+    def __init__(self, overlays, direction):
+        super().__init__(overlays.host)
+        self.overlays, self.direction = weakref.ref(overlays), direction
+        self.reason = ""
+        self.setObjectName(f"vertexRing{direction}")
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_slot(self, label, key, reason):
+        self.reason = reason
+        self.setAccessibleName(label)
+        set_tip(self, reason or f"{label} · {key}")
+        self.update()
+
+    def _hover(self, showing):
+        overlays = self.overlays()
+        if overlays is not None:
+            overlays._ring_hover(self.direction, showing)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover(False)
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        self._hover(True)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._hover(False)
+        super().focusOutEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(0.35 if self.reason else 1.0)
+        hover = self.underMouse() or self.hasFocus()
+        p.setPen(QPen(QColor(theme.ACCENT) if hover else QColor(200, 173, 255, 115), 2 if hover else 1))
+        p.setBrush(QColor(7, 8, 14, 230))
+        p.drawEllipse(QRectF(1, 1, 24, 24))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(theme.WARNING if self.direction == "S" else theme.TEXT), 1.5,
+                      Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if self.direction == "N":
+            p.drawLine(8, 15, 16, 7)
+            p.drawLine(10, 17, 18, 9)
+            p.drawLine(16, 7, 18, 9)
+            p.drawLine(8, 15, 7, 18)
+            p.drawLine(7, 18, 10, 17)
+            p.drawLine(13, 19, 19, 19)
+        elif self.direction == "E":
+            if self.accessibleName() == "Add point":
+                p.drawLine(7, 13, 19, 13)
+                p.drawLine(13, 7, 13, 19)
+            else:
+                p.save()
+                p.translate(13, 13)
+                p.rotate(-35)
+                p.drawRoundedRect(QRectF(-9, -3, 7, 6), 3, 3)
+                p.drawRoundedRect(QRectF(2, -3, 7, 6), 3, 3)
+                p.drawLine(0, -6, 0, -4)
+                p.drawLine(0, 4, 0, 6)
+                p.restore()
+        elif self.direction == "S":
+            p.drawLine(7, 9, 19, 9)
+            p.drawLine(11, 6, 15, 6)
+            p.drawRoundedRect(QRectF(9, 9, 8, 11), 1, 1)
+            p.drawLine(12, 12, 12, 17)
+            p.drawLine(14, 12, 14, 17)
+        else:
+            p.drawEllipse(QRectF(6, 6, 5, 5))
+            p.drawEllipse(QRectF(6, 15, 5, 5))
+            p.drawLine(10, 10, 19, 18)
+            p.drawLine(10, 16, 19, 7)
+
+
+class _DismissRing(QObject):
+    """Dismiss the ring on presses handled by other map overlays."""
 
     def __init__(self, overlays):
         super().__init__()
@@ -402,7 +487,7 @@ class _DismissDetach(QObject):
             overlays = self._overlays()
             if overlays is not None and (session := overlays._sess) is not None:
                 try:
-                    session.hide_detach()
+                    session.hide_ring()
                 except RuntimeError:
                     pass
         return False
@@ -426,7 +511,7 @@ class _RearmFilter(QObject):
             s = scr.sess
             if s is not None and not s.closed and scr.ctx.current_board == "RV-Keep":
                 if mouse_pressed:
-                    s.hide_detach()
+                    s.hide_ring()
                 if s.rearm():
                     scr._sync_tool_hint()
         except RuntimeError:
@@ -540,16 +625,19 @@ class MapOverlays:
                                     f"border:1px solid rgba(200,173,255,0.45);font-family:{MONO};font-size:10px;"
                                     f"padding:4px 10px;")
         self.delete_chip = self._mk_delete_chip()
-        self.detach_chip = self._mk_detach_chip()
+        self.ring_buttons = {direction: self._mk_ring_button(direction) for direction in "NESW"}
         self.toast = self._mk_toast()
-        self._dismiss_detach = _DismissDetach(self)
+        self._dismiss_ring = _DismissRing(self)
         for w in (self.pill, self.chip, self.legend, self.tag, self.line_tag, self.delete_chip, self.toast,
                   self.toast_undo):
-            w.installEventFilter(self._dismiss_detach)
+            w.installEventFilter(self._dismiss_ring)
         try:
             QWidget.setTabOrder(canvas, self.delete_chip)
-            QWidget.setTabOrder(self.delete_chip, self.detach_chip)
-            QWidget.setTabOrder(self.detach_chip, self.toast_undo)
+            previous = self.delete_chip
+            for b in self.ring_buttons.values():
+                QWidget.setTabOrder(previous, b)
+                previous = b
+            QWidget.setTabOrder(previous, self.toast_undo)
         except (RuntimeError, TypeError):
             pass
         self._toast_timer = QTimer()
@@ -613,21 +701,23 @@ class MapOverlays:
         b.hide()
         return b
 
-    def _mk_detach_chip(self) -> QPushButton:
-        b = _own_mouse(QPushButton("Detach", self.host))
-        b.setObjectName("detachLineChip")
-        set_tip(b, "Pull this line away from the junction. Undo joins it again.")
-        b.setCursor(Qt.CursorShape.PointingHandCursor)
-        b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        b.setFixedHeight(34)
-        b.setStyleSheet(f"QPushButton{{background:rgba(7,8,14,0.9);color:{theme.ACCENT};"
-                        f"border:1px solid rgba(200,173,255,0.45);border-radius:17px;"
-                        f"font-size:13px;font-weight:500;padding:0 14px;}}"
-                        f"QPushButton:hover,QPushButton:focus{{border-color:{theme.ACCENT};}}")
-        b.adjustSize()
-        b.clicked.connect(self._on_detach_clicked)
+    def _mk_ring_button(self, direction) -> QPushButton:
+        b = _own_mouse(_RingButton(self, direction))
+        b.clicked.connect(lambda: self._on_ring_clicked(direction))
         b.hide()
         return b
+
+    def _ring_hover(self, direction, showing) -> None:
+        s = self._sess
+        if s is None or s.ring_kind is None:
+            return
+        label, key, reason = s.ring_slot(direction)
+        text = reason or f"{label} · {key}"
+        if showing:
+            s.ring_hint = text
+        elif s.ring_hint == text:
+            s.ring_hint = ""
+        s.vertex_state_changed.emit()
 
     def _mk_toast(self) -> QFrame:
         t = _own_mouse(QFrame(self.host))
@@ -725,6 +815,8 @@ class MapOverlays:
         segment = s.selected_segment()
         if self._refusal_timer.isActive():
             text = "Points stay inside your area"
+        elif s.ring_hint:
+            text = s.ring_hint
         elif (junction_count := s.junction_count()) > 1:
             text = f"Junction · {_plural(junction_count, 'line', 'lines')}"
         else:
@@ -746,8 +838,9 @@ class MapOverlays:
 
     def _hide_selection(self) -> None:
         self._focus_back_to_map(self.delete_chip)
-        self._focus_back_to_map(self.detach_chip)
-        for w in (self.line_tag, self.delete_chip, self.detach_chip):
+        for b in self.ring_buttons.values():
+            self._focus_back_to_map(b)
+        for w in (self.line_tag, self.delete_chip, *self.ring_buttons.values()):
             try:
                 w.hide()
             except RuntimeError:
@@ -790,11 +883,9 @@ class MapOverlays:
         if self._sess is not None:
             self._sess.handle_action("delete")
 
-    def _on_detach_clicked(self) -> None:
-        s = self._sess
-        if s is not None and (lid := s.selected_id()) is not None and (index := s.detach_index) is not None:
-            s.hide_detach()
-            s.detach_vertex(lid, index)
+    def _on_ring_clicked(self, direction) -> None:
+        if self._sess is not None:
+            self._sess.activate_ring(direction)
 
     def _on_undo_clicked(self) -> None:
         if self._sess is not None:
@@ -839,7 +930,7 @@ class MapOverlays:
             w.setParent(self.host)
             _own_mouse(w)
             for child in (w, *w.findChildren(QWidget)):
-                child.installEventFilter(self._dismiss_detach)
+                child.installEventFilter(self._dismiss_ring)
             w.show()
         self.place()
 
@@ -892,19 +983,40 @@ class MapOverlays:
                     ty = y + bh + 4
                 mv(self.delete_chip, x, y)
                 mv(self.line_tag, x, ty)
-        a = s.detach_anchor_canvas_px() if sel is not None else None
-        b = self.detach_chip
-        if a is not None and 0 <= a[0] < cw and 0 <= a[1] < ch:
-            x = a[0] + 12
-            if x + b.width() > cw - 8:
-                x = max(8, a[0] - b.width() - 12)
-            y = min(max(8, a[1] - b.height() // 2), max(8, ch - b.height() - 8))
-            mv(b, x, y)
-            b.show()
-            b.raise_()
-        elif not b.isHidden():
-            self._focus_back_to_map(b)
-            b.hide()
+        a = s.ring_anchor_canvas_px() if sel is not None else None
+        if a is not None:
+            offset = self.host.pos() if self.host is not self.canvas else None
+            left, top_edge = (offset.x(), offset.y()) if offset is not None else (0, 0)
+            cx = min(max(left + 47, a[0]), left + self.host.width() - 47)
+            cy = min(max(top_edge + 47, a[1]), top_edge + self.host.height() - 47)
+            offsets = ((0, -34), (34, 0), (0, 34), (-34, 0))
+            if any(math.hypot(cx + dx - a[0], cy + dy - a[1]) < 21 for dx, dy in offsets):
+                for sx, sy in ((0, 26), (0, -26), (26, 0), (-26, 0)):
+                    x, y = cx + sx, cy + sy
+                    if (left + 47 <= x <= left + self.host.width() - 47
+                            and top_edge + 47 <= y <= top_edge + self.host.height() - 47
+                            and all(math.hypot(x + dx - a[0], y + dy - a[1]) >= 21 for dx, dy in offsets)):
+                        cx, cy = x, y
+                        break
+            for direction, (dx, dy) in zip("NESW", offsets):
+                button = self.ring_buttons[direction]
+                button.set_slot(*s.ring_slot(direction))
+                mv(button, cx + dx - 13, cy + dy - 13)
+                button.show()
+                button.raise_()
+            tag_height = self.line_tag.height()
+            bh = self.delete_chip.height() if self.delete_chip.isVisibleTo(self.canvas) else 0
+            y = cy - 55 - tag_height - bh - 4
+            if y < 8:
+                y = cy + 55
+            x = min(max(8, cx - 47), max(8, cw - max(self.line_tag.width(), self.delete_chip.width()) - 8))
+            mv(self.line_tag, x, y)
+            mv(self.delete_chip, x, y + tag_height + 4)
+        else:
+            for button in self.ring_buttons.values():
+                if not button.isHidden():
+                    self._focus_back_to_map(button)
+                    button.hide()
         if self.toast.isVisibleTo(self.canvas):
             self.toast.adjustSize()
             mv(self.toast, max(0, (cw - self.toast.width()) // 2), max(0, ch - self.toast.height() - 16))
@@ -930,7 +1042,7 @@ class MapOverlays:
             except (RuntimeError, TypeError):
                 pass
         self._hooks = []
-        for w in (self.pill, self.chip, self.legend, self.tag, self.line_tag, self.delete_chip, self.detach_chip,
+        for w in (self.pill, self.chip, self.legend, self.tag, self.line_tag, self.delete_chip, *self.ring_buttons.values(),
                   self.toast):
             _delete_now(w)
 
@@ -1411,7 +1523,9 @@ class RvKeep(ReviewScreen):
             "Edit lines", "removeLines",
             "Click a line to select it. Drag a white point to move it; it snaps to nearby lines "
             "(hold Shift to place it freely). Press Delete to remove the line. Undo takes back the last edit. "
-            "Right-click on the map also starts a line.",
+            "Right-click on the map also starts a line. "
+            "Click a point or a segment of the selected line for its tools: draw from here, detach, "
+            "delete, split, add a point.",
         ))
         self.kept_unclassified_note = label(muted=True, name="unclassifiedLinesNote")
         self.kept_unclassified_note.hide()
@@ -1716,8 +1830,12 @@ class RvKeep(ReviewScreen):
 
     def _sync_selection_controls(self, *_args) -> None:
         s = self._bound
-        if s is not None and not s.closed and s.tool is not None and not s.tool.drawing:
-            s.tool.set_draw_class(s.tool.default_draw_class())
+        if s is not None and not s.closed and s.tool is not None:
+            selection = (s, s.selected_id())
+            if not s.tool.drawing and (selection != getattr(self, "_draw_selection", None)
+                                       or getattr(self, "_was_drawing", False)):
+                s.tool.set_draw_class(s.tool.default_draw_class())
+            self._draw_selection, self._was_drawing = selection, s.tool.drawing
         self._sync_delete()
         self._sync_drawing()
 
@@ -1924,7 +2042,10 @@ class RvKeep(ReviewScreen):
                              (s.segments_deleted_count, "segment deleted", "segments deleted"),
                              (s.added_count, "line added", "lines added"),
                              (s.extended_count, "line extended", "lines extended"),
-                             (s.moved_count, "point moved", "points moved")):
+                             (s.split_count, "line split", "lines split"),
+                             (s.moved_count, "point moved", "points moved"),
+                             (s.points_added_count, "point added", "points added"),
+                             (s.points_deleted_count, "point deleted", "points deleted")):
             if n:
                 edits.append(_plural(n, one, many))
         self.deleted_label.setText(" · ".join(edits))

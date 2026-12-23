@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from qgis.PyQt.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen
 from qgis.PyQt.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
                                  QListView, QScrollArea, QSizePolicy, QVBoxLayout, QWidget, QComboBox)
@@ -630,9 +630,20 @@ class FitScrollArea(QScrollArea):
         try:
             w = self.widget()
             if w is not None and isinstance(new, QWidget) and w.isAncestorOf(new):
-                self.ensureWidgetVisible(new, FOCUS_MARGIN, FOCUS_MARGIN)
+                self._show_whole(new)
         except RuntimeError:
             pass
+
+    def _show_whole(self, w) -> None:
+        """Scroll so all of ``w`` is in view.  Qt's ensureWidgetVisible follows a text field's cursor, not its frame."""
+        top = w.mapTo(self.widget(), QPoint(0, 0)).y()
+        bottom = top + w.height()
+        view, bar = self.viewport().height(), self.verticalScrollBar()
+        margin = max(0, min(FOCUS_MARGIN, (view - w.height()) // 2))
+        if top - margin < bar.value() or w.height() > view:
+            bar.setValue(top - margin)
+        elif bottom + margin > bar.value() + view:
+            bar.setValue(bottom + margin - view)
 
     def setWidget(self, w) -> None:
         super().setWidget(w)

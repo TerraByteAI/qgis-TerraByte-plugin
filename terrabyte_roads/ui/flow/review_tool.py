@@ -1,4 +1,5 @@
-"""Handle map selection, hover, vertex dragging, line drawing, panning and review keyboard shortcuts."""
+"""Handle map selection, hover, the point and segment ring, vertex dragging, line drawing, panning and review keyboard
+shortcuts."""
 from __future__ import annotations
 
 import sys
@@ -16,12 +17,17 @@ KEY = Qt.Key
 MOD = Qt.KeyboardModifier
 _OTHER = {KEY.Key_Delete: "delete", KEY.Key_Backspace: "delete", KEY.Key_Escape: "deselect"}
 _DRAW = {KEY.Key_Backspace: "draw_remove", KEY.Key_Enter: "draw_finish", KEY.Key_Return: "draw_finish"}
-CLAIMED = set(_OTHER) | set(_DRAW) | {KEY.Key_Z}
+_RING = {KEY.Key_E: "ring_N", KEY.Key_D: "ring_E", KEY.Key_A: "ring_E", KEY.Key_Delete: "ring_S",
+         KEY.Key_Backspace: "ring_S", KEY.Key_S: "ring_W", KEY.Key_Escape: "ring_close"}
+_RING_PRESSES = set(_RING.values())
+_RING_ACTIONS = _RING_PRESSES - {"ring_close"}
+_NO_REPEAT = _RING_PRESSES | {"undo", "draw_finish"}
+CLAIMED = set(_OTHER) | set(_DRAW) | set(_RING) | {KEY.Key_Z}
 MAC = sys.platform == "darwin"
 DRAG_PX = 4
 PRESS_KEPT_S = 10.0
 _SO, _KP, _KR = QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease
-LATE = ("delete", "undo", "draw_remove", "draw_finish")
+LATE = {"delete", "undo", "draw_remove", "draw_finish"} | _RING_ACTIONS
 
 
 def _plain(modifiers) -> bool:
@@ -30,18 +36,23 @@ def _plain(modifiers) -> bool:
     return not (modifiers & mask)
 
 
-def key_action(key: int, modifiers, drawing: bool = False) -> Optional[str]:
+def key_action(key: int, modifiers, drawing: bool = False, ring_kind: Optional[str] = None) -> Optional[str]:
     """The review action for a key press, or None when the key is not ours.
 
     Delete and Backspace delete, Esc deselects, Ctrl+Z (Cmd+Z on a Mac, which Qt reports as Control) undoes.  While
-    drawing, Backspace removes the last point and Enter finishes the line."""
+    drawing, Backspace removes the last point and Enter finishes the line.  While the ring is open (``ring_kind``),
+    its keys run its actions and Esc closes it."""
     if key == KEY.Key_Z:
         only = modifiers & (MOD.ControlModifier | MOD.AltModifier | MOD.MetaModifier | MOD.ShiftModifier)
         return "undo" if only == MOD.ControlModifier else None
     if not _plain(modifiers) or modifiers & MOD.ShiftModifier:
         return None
-    if drawing and key in _DRAW:
-        return _DRAW[key]
+    if drawing:
+        return _DRAW.get(key, _OTHER.get(key))
+    if ring_kind is not None and key in _RING:
+        if (key == KEY.Key_D and ring_kind != "point") or (key == KEY.Key_A and ring_kind != "segment"):
+            return None
+        return _RING[key]
     return _OTHER.get(key)
 
 
@@ -71,7 +82,7 @@ class _Filter(QObject):
     def __init__(self, tool: "ReviewTool"):
         super().__init__()
         self.tool = tool
-        self._down: Dict[int, float] = {}
+        self._down: Dict[int, tuple[float, str]] = {}
         self.late = 0
 
     def _ours(self, obj) -> bool:
@@ -112,7 +123,10 @@ class _Filter(QObject):
                     return False
                 ev.accept()
                 return True
-            act = key_action(ev.key(), ev.modifiers(), self.tool.drawing)
+            act = key_action(ev.key(), ev.modifiers(), self.tool.drawing, sess.ring_kind)
+            key = int(ev.key())
+            if ev.isAutoRepeat() and (seen := self._down.get(key)) is not None and seen[1] in _RING_PRESSES:
+                act = seen[1]
             if typ == _KR:
                 return self._released(obj, ev, act)
             if not act or not self._ours(obj):
@@ -120,8 +134,8 @@ class _Filter(QObject):
             if typ == _SO:
                 ev.accept()
                 return True
-            self._down[int(ev.key())] = time.monotonic()
-            if ev.isAutoRepeat() and act in ("undo", "draw_finish"):
+            self._down[key] = time.monotonic(), act
+            if ev.isAutoRepeat() and act in _NO_REPEAT:
                 return True
             sess.rearm()
             self.tool.dispatch(act)
@@ -139,7 +153,7 @@ class _Filter(QObject):
         if ev.isAutoRepeat():
             return act is not None
         seen = self._down.pop(key, None)
-        if seen is not None and time.monotonic() - seen < PRESS_KEPT_S:
+        if seen is not None and time.monotonic() - seen[0] < PRESS_KEPT_S:
             ev.accept()
             return True
         if act not in LATE:
@@ -178,7 +192,6 @@ class ReviewTool(QgsMapTool):
         self._right_dragged = False
         self._press: Optional[QPoint] = None
         self._vertex_press: Optional[tuple[int, int]] = None
-        self._show_detach_on_release = False
         self._dragging = False
         self.drawing = False
         self._draw_class = 2
@@ -297,13 +310,19 @@ class ReviewTool(QgsMapTool):
                     return
                 if name == "delete":
                     return
+            if name == "ring_close":
+                self.session.hide_ring()
+                return
+            if name in _RING_ACTIONS:
+                self.session.activate_ring(name[-1])
+                return
             self.action.emit(name)
             self.session.handle_action(name)
         except RuntimeError:
             return
 
     def keyPressEvent(self, e) -> None:
-        act = key_action(e.key(), e.modifiers(), self.drawing)
+        act = key_action(e.key(), e.modifiers(), self.drawing, self.session.ring_kind)
         if act is None:
             e.ignore()
             return
@@ -331,7 +350,7 @@ class ReviewTool(QgsMapTool):
             if not self.is_active():
                 return
         self.cancel_drag()
-        self.session.hide_detach()
+        self.session.hide_ring()
         self.session.hover_vertex(None)
         self.session.hover_line(None)
         self._press, self._dragging = None, False
@@ -339,6 +358,16 @@ class ReviewTool(QgsMapTool):
         self.drawing = True
         self.canvas().setCursor(Qt.CursorShape.CrossCursor)
         self.drawing_changed.emit()
+
+    def start_drawing_from_ring(self, point: QgsPointXY, snap) -> bool:
+        """Start drawing at the ring's exact point; ``snap`` names the vertex or segment it lies on."""
+        if self.drawing or not self.session.can_place_draw_point(point):
+            return False
+        self.start_drawing(self.draw_class)
+        if not self.drawing:
+            return False
+        self._record_draw_point(point, snap)
+        return True
 
     def set_draw_class(self, class_id: int) -> None:
         if self.extension is None and self.session.class_on.get(class_id, False):
@@ -397,6 +426,9 @@ class ReviewTool(QgsMapTool):
                 return
         self._draw_last_click = position
         self._draw_cursor = position, free
+        self._record_draw_point(point, snap)
+
+    def _record_draw_point(self, point: QgsPointXY, snap) -> None:
         if self.draw_points and point == self.draw_points[-1]:
             return
         if not self.draw_points:
@@ -427,7 +459,6 @@ class ReviewTool(QgsMapTool):
         if self._vertex_press is None:
             return
         self._press, self._vertex_press, self._dragging = None, None, False
-        self._show_detach_on_release = False
         try:
             self.session.clear_drag_preview()
             self.session.hover_vertex(None)
@@ -447,14 +478,14 @@ class ReviewTool(QgsMapTool):
             cursor = Qt.CursorShape.PointingHandCursor if lid is not None else Qt.CursorShape.ArrowCursor
         self.canvas().setCursor(cursor)
 
-    def _vertex_point(self, e, line_id: int, index: int) -> tuple[Optional[QgsPointXY], Optional[QgsPointXY]]:
-        """Return the target and any snap to a stationary vertex or segment, both in the run CRS."""
+    def _vertex_point(self, e, line_id: int, index: int) -> tuple[Optional[QgsPointXY], Optional[dict]]:
+        """The drop position in the run CRS and the details of the vertex or segment it snapped to, if any."""
         canvas_pt = self.toMapCoordinates(e.pos())
         try:
             if not (e.modifiers() & MOD.ShiftModifier):
-                snapped = self.session.snap_target(canvas_pt, line_id, index=index)
+                snapped = self.session.snap_target(canvas_pt, line_id, index=index, details=True)
                 if snapped is not None:
-                    return snapped, snapped
+                    return snapped
                 neighbour = self.session.neighbor_target(canvas_pt, line_id, index)
                 if neighbour is not None:
                     return neighbour, None
@@ -470,12 +501,9 @@ class ReviewTool(QgsMapTool):
         if e.button() == Qt.MouseButton.RightButton:
             self._right_press, self._right_dragged = QPoint(e.pos()), False
             return
-        was_showing_detach = self.session.detach_index is not None
-        self.session.hide_detach()
         if e.button() == Qt.MouseButton.LeftButton:
             self.cancel_drag()
             self._press, self._dragging = QPoint(e.pos()), False
-            self._show_detach_on_release = not was_showing_detach
             lid = self.session.selected_id()
             if lid is not None:
                 index = self.session.vertex_at(self.toMapCoordinates(e.pos()))
@@ -489,14 +517,15 @@ class ReviewTool(QgsMapTool):
                     self._add_draw_point(e)
                 self.finish_drawing()
             return
-        self.session.hide_detach()
+        self.session.hide_ring()
         super().canvasDoubleClickEvent(e)
 
     def canvasMoveEvent(self, e) -> None:
         try:
             if self._right_press is not None and e.buttons() & Qt.MouseButton.RightButton:
-                if (e.pos() - self._right_press).manhattanLength() >= DRAG_PX:
+                if not self._right_dragged and (e.pos() - self._right_press).manhattanLength() >= DRAG_PX:
                     self._right_dragged = True
+                    self.session.hide_ring()
                 return
             if e.buttons() & Qt.MouseButton.LeftButton:
                 if self._press is None:
@@ -509,13 +538,14 @@ class ReviewTool(QgsMapTool):
                         self._draw_cursor = None
                         self._refresh_drawing()
                     else:
+                        self.session.hide_ring()
                         self.session.hover_vertex(None)
                 if self._vertex_press is None:
                     self.canvas().panAction(e)
                     return
                 lid, index = self._vertex_press
                 point, snapped = self._vertex_point(e, lid, index)
-                self.session.set_snap_point(snapped)
+                self.session.set_snap_point(point if snapped is not None else None)
                 if point is None:
                     self.session.clear_drag_preview()
                     valid = False
@@ -537,21 +567,25 @@ class ReviewTool(QgsMapTool):
             try:
                 if self.drawing:
                     self.finish_drawing()
-                elif (press is not None and not self._right_dragged
-                      and (e.pos() - press).manhattanLength() < DRAG_PX
-                      and self.session.pick_at(self.toMapCoordinates(e.pos())) is None):
-                    self._add_draw_point(e, start=True)
-                    self.canvas().setFocus()
+                elif press is not None:
+                    self.session.hide_ring()
+                    if (not self._right_dragged and (e.pos() - press).manhattanLength() < DRAG_PX
+                            and self.session.pick_at(self.toMapCoordinates(e.pos())) is None):
+                        self._add_draw_point(e, start=True)
+                        self.canvas().setFocus()
             except RuntimeError:
                 pass
             return
         if e.button() != Qt.MouseButton.LeftButton or self._press is None:
             return
-        was_drag, vertex_press = self._dragging, self._vertex_press
-        show_detach = self._show_detach_on_release
+        press, was_drag, vertex_press = self._press, self._dragging, self._vertex_press
         self._press, self._vertex_press, self._dragging = None, None, False
-        self._show_detach_on_release = False
         try:
+            if not was_drag and (e.pos() - press).manhattanLength() >= DRAG_PX:
+                self.session.hide_ring()
+                if vertex_press is None:
+                    return
+                was_drag = True
             if self.drawing:
                 if was_drag:
                     self.canvas().panActionEnd(e.pos())
@@ -562,12 +596,12 @@ class ReviewTool(QgsMapTool):
                 lid, index = vertex_press
                 if self.session.selected_id() == lid:
                     if was_drag:
-                        point, _ = self._vertex_point(e, lid, index)
+                        point, snapped = self._vertex_point(e, lid, index)
                         self.session.clear_drag_preview()
                         if point is not None:
-                            self.session.move_vertex(lid, index, point)
-                    elif show_detach:
-                        self.session.show_detach(index)
+                            self.session.move_vertex(lid, index, point, snap=snapped)
+                    else:
+                        self.session.show_point_ring(index)
                 self._hover_at(self.toMapCoordinates(e.pos()))
             elif was_drag:
                 self.canvas().panActionEnd(e.pos())
